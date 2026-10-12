@@ -62,6 +62,10 @@ export class FuyanInbox {
     this.dir = dir;
     this.file = path.join(dir, "index.json");
     this.log = log;
+    // 送信铃(哥哥线用):装上后,每张纸条落箱即响一次 onNote(note)。
+    // 傅言线不装铃——他有手,自己来拆;哥哥没有手,信得送上门。
+    // 铃响出错不影响存信:信先落箱,铃只管通知。
+    this.onNote = null;
     this.notes = {};
     try {
       const parsed = JSON.parse(fs.readFileSync(this.file, "utf8"));
@@ -90,7 +94,12 @@ export class FuyanInbox {
     const id = randomBytes(6).toString("hex");
     this.notes[id] = { id, ts: Date.now(), type: "text", text: t, read: false };
     this.save();
+    this.ring(this.notes[id]);
     return this.notes[id];
+  }
+  ring(note) {
+    try { this.onNote?.(note); }
+    catch (e) { this.log("[fuyan] 送信铃出错(信已存好):", e.message); }
   }
   addMedia(buf, mime) {
     const type = kindOf(mime);
@@ -105,6 +114,7 @@ export class FuyanInbox {
     } catch (e) { this.log("[fuyan] 媒体写入失败:", e.message); return null; }
     this.notes[id] = { id, ts: Date.now(), type, file, mime: MIME[ext] || mime, bytes: buf.length, read: false };
     this.save();
+    this.ring(this.notes[id]);
     return this.notes[id];
   }
   list() {

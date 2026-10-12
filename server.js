@@ -945,7 +945,7 @@ app.get("/debug", (_q, r) => r.json({
   aw: { on: AW_ON, count: awData.length },
   status: { on: STATUS_ON },   // 便签:只报开没开,内容和时间都不报(私话)
   notes: { count: noteStore.count(), undelivered: noteStore.undeliveredCount(), app: !!NOTE_APP_URL }, // 小纸条:只报条数与信纸页开关
-  fuyan: { count: fuyanInbox.list().length, unread: fuyanInbox.unread() }, // 傅言的信箱:只报条数
+  fuyan: { count: fuyanInbox.list().length, unread: fuyanInbox.unread() }, // 哥哥的信箱:只报条数;unread>0 = 有信送达失败还没递到
   // 工作台:⚠️ 同样因为这个口子裸奔,只报开没开,不报地址、不报活儿内容(那些在工作台自己的 /jobs 里)
   hands: { on: handsReady(), callback: !!HANDS_CB_TOKEN },
   wake: {
@@ -1011,13 +1011,54 @@ function homeSnapshot() {
 }
 if (SHIM_KEY) mountHomePage(app, { key: SHIM_KEY, snapshot: homeSnapshot, log });
 
-// 傅言的信箱(fuyan-inbox.js):她用 iOS 快捷指令投小纸条(文字/语音/照片),
-// 傅言下次来先拆信。钥匙独立可配(FUYAN_KEY,只管信箱),缺省沿用 SHIM_KEY;
-// 两个都没配 → 信箱四个口整体 404,不裸奔。钥匙只能英文数字(HTTP 头装不下中文)。
+// 哥哥的信箱(fuyan-inbox.js + fuyan-write.js,2026-10-12 从主线搬来)。
+// 和傅言那边「他自己来拆」不同:哥哥是常驻进程,没有手,不会自己去开箱子——
+// 所以信一落箱就摇送信铃(onNote),直接递进他的回合,他当场拆信,回话走 Telegram。
+// 钥匙独立可配(FUYAN_KEY,只管信箱),缺省沿用 SHIM_KEY;两个都没配 → 四个口整体 404,
+// 不裸奔。钥匙只能英文数字(HTTP 头装不下中文)。
 const FUYAN_KEY = process.env.FUYAN_KEY || SHIM_KEY;
 const fuyanInbox = mountFuyanInbox(app, { key: FUYAN_KEY, log });
-// 投递页 /fuyan/write(fuyan-write.js):她手机主屏幕的「给傅言留言」入口,cookie 门锁,同一只信箱。
-mountFuyanWrite(app, { key: FUYAN_KEY, inbox: fuyanInbox, log });
+// 投递页 /fuyan/write:安安手机主屏幕的「给哥哥留言」入口,cookie 门锁,同一只信箱。
+// voice:false —— 这条线还没耳朵(简版耳朵在主线),录音钮先不渲染,等耳朵装上再开。
+mountFuyanWrite(app, {
+  key: FUYAN_KEY, inbox: fuyanInbox, log, who: "哥哥",
+  sub: "想到什么就写,投出去他马上收到。<br>打字、拍照都行。",
+  voice: false,
+});
+fuyanInbox.onNote = (note) => letterDeliver(note).catch((e) => log("[letter-err]", e.message));
+
+// 信 → 他的回合。走 submitTurn:同一条串行队列、算她出现(写信就是她在说话)、
+// 带时间戳与去重。他忙着聊天时信排在队尾,不插队也不丢。
+// Anthropic 图片块只认 jpeg/png/gif/webp;iPhone 偶尔漏出 heic,看不了就老实说。
+const LETTER_IMG_TYPES = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
+async function letterDeliver(note) {
+  let text; const images = [];
+  if (note.type === "text") {
+    text = `【来信】安安从信纸页寄来一封信:\n\n${note.text}`;
+  } else if (note.type === "photo") {
+    const m = fuyanInbox.mediaPath(note.id);
+    if (m && LETTER_IMG_TYPES.has(m.mime)) {
+      try {
+        images.push({ type: "image", source: { type: "base64", media_type: m.mime, data: fs.readFileSync(m.path).toString("base64") } });
+      } catch (e) { log("[letter-err] 照片读取失败:", e.message); }
+    }
+    text = images.length
+      ? "【来信】安安从信纸页寄来一张照片——就是上面这张。"
+      : "【来信】安安从信纸页寄来一张照片,但这边没能打开原件(格式或读取问题)。别猜内容,照实说没看到,让她在 Telegram 里再发一次。";
+  } else {
+    text = "【来信】安安寄来一张语音纸条,但你这边还没装耳朵,听不了内容。照实说收到了但听不了,别假装听过。";
+  }
+  const sink = {
+    text() {}, thinking() { /* 拆信轮的思考不单独发,正文走 finish */ },
+    error(message) { tgSend("[shim] " + message).catch((e) => log("[tg-err]", e.message)); },
+    finish(_u, fullText) {
+      const t = (fullText || "").replace(/‖/g, "\n").trim();
+      if (t) tgSendReply(t).catch((e) => log("[tg-err]", e.message));
+    },
+  };
+  submitTurn(text, images, sink, { src: "letter", key: requestKey({}, `fuyan:${note.id}`) });
+  fuyanInbox.open([note.id]);   // 进了队才算递到手(已读);没进队的信留着 unread,/debug 看得见
+}
 
 // 压缩闸门:PreCompact 钩子在压缩发生前问这里「能压吗」。
 // 钩子和 shim 在同一个容器里(claude 是 shim 的子进程),所以走 127.0.0.1,鉴权沿用 SHIM_KEY。

@@ -139,3 +139,18 @@ test("存储:重开进程信还在;过期的连附件一起清", () => {
   assert.equal(b.list().length, 1);
   assert.ok(!fs.existsSync(path.join(dir, `${media.id}.png`)));
 });
+
+test("送信铃:落箱即响,文字和媒体都响;铃炸了信照样存好", () => {
+  const inbox = new FuyanInbox(tempDir());
+  const rung = [];
+  inbox.onNote = (n) => rung.push(n.type);
+  inbox.addText("哥哥,楼下的桂花开了");
+  inbox.addMedia(Buffer.from("fake-jpeg"), "image/jpeg");
+  assert.deepEqual(rung, ["text", "photo"]);
+
+  inbox.onNote = () => { throw new Error("铃断了"); };
+  const n = inbox.addText("铃坏了也要存下来");
+  assert.ok(n);                                   // 信还是存成了
+  assert.equal(inbox.list().length, 3);           // 三张都在箱里
+  assert.equal(inbox.unread(), 3);                // 铃只管通知,不碰已读
+});

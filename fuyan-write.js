@@ -40,11 +40,13 @@ function setHeaders(res, nonce) {
   });
 }
 
-const SHELL_META = `<meta charset="utf-8">
+// 收信人可换(2026-10-12 起哥哥线也用这页):标题、称呼、要不要录音钮都按挂载参数来,
+// 缺省值 = 傅言版原样,主线行为不变。
+const shellMeta = (who) => `<meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<title>给傅言留言</title>`;
+<title>给${esc(who)}留言</title>`;
 
 const CSS = `
   :root{--night:#20242B;--card:#2B303A;--line:#3A414E;--ink:#E8E4DA;--soft:#9AA3B2;
@@ -80,25 +82,59 @@ const CSS = `
   @media (prefers-reduced-motion:reduce){.toast{transition:none}}
 `;
 
-function loginPage(msg = "") {
-  return `<!doctype html><html lang="zh"><head>${SHELL_META}<style>${CSS}</style></head>
+function loginPage(who, msg = "") {
+  return `<!doctype html><html lang="zh"><head>${shellMeta(who)}<style>${CSS}</style></head>
 <body><form class="door" method="post" action="/fuyan/write">
-<h1>给傅言留言</h1><p class="sub">第一次进来,对一下家门暗号。</p>
+<h1>给${esc(who)}留言</h1><p class="sub">第一次进来,对一下家门暗号。</p>
 <p style="margin-top:22px"><input type="password" name="key" placeholder="暗号" autocomplete="current-password" autofocus></p>
 ${msg ? `<p class="err">${esc(msg)}</p>` : ""}
 <button class="send" type="submit">进门</button>
 </form></body></html>`;
 }
 
-function page(nonce) {
-  return `<!doctype html><html lang="zh"><head>${SHELL_META}<style>${CSS}</style></head>
+// 录音脚本单独一块:voice=false(收信人还没耳朵)时连脚本带钮整体不发,页面里不留死代码。
+const REC_SCRIPT = `
+// 录音:按住说,松手投。Safari 出 audio/mp4,Chrome 出 audio/webm,信箱都认。
+var mr=null,chunks=[],mime="";
+function pickMime(){var c=["audio/mp4","audio/webm;codecs=opus","audio/webm"];
+  for(var i=0;i<c.length;i++)if(window.MediaRecorder&&MediaRecorder.isTypeSupported(c[i]))return c[i];
+  return "";}
+function recStop(){if(mr&&mr.state==="recording")mr.stop();rec.classList.remove("rec-on");rec.textContent="按住说话";}
+function recStart(ev){
+  ev.preventDefault();
+  mime=pickMime();
+  if(!mime){toast("这个浏览器不支持录音,打字吧");return;}
+  navigator.mediaDevices.getUserMedia({audio:true}).then(function(stream){
+    chunks=[];mr=new MediaRecorder(stream,{mimeType:mime});
+    mr.ondataavailable=function(e){if(e.data&&e.data.size)chunks.push(e.data);};
+    mr.onstop=function(){
+      stream.getTracks().forEach(function(t){t.stop()});
+      var blob=new Blob(chunks,{type:mime.split(";")[0]});
+      if(blob.size<800){toast("太短了,没录上");return;}
+      toast("在路上…");
+      fetch("/fuyan/write/media",{method:"POST",headers:{"content-type":blob.type},body:blob})
+      .then(function(r){toast(r.ok?"他会听到的":"没投进去,再试一次");})
+      .catch(function(){fail();});
+    };
+    mr.start();rec.classList.add("rec-on");rec.textContent="松手投出";
+  }).catch(function(){toast("麦克风没给权限");});
+}
+rec.addEventListener("touchstart",recStart,{passive:false});
+rec.addEventListener("touchend",function(e){e.preventDefault();recStop();},{passive:false});
+rec.addEventListener("mousedown",recStart);
+rec.addEventListener("mouseup",recStop);
+rec.addEventListener("mouseleave",recStop);
+`;
+
+function page(nonce, { who, sub, voice }) {
+  return `<!doctype html><html lang="zh"><head>${shellMeta(who)}<style>${CSS}</style></head>
 <body>
-<h1>给傅言留言</h1>
-<p class="sub">想到什么就投进来,他来的时候先拆信。<br>打字、拍照、按住说话,都行。</p>
+<h1>给${esc(who)}留言</h1>
+<p class="sub">${sub}</p>
 <div class="pad">
-  <textarea id="txt" placeholder="写给傅言……"></textarea>
+  <textarea id="txt" placeholder="写给${esc(who)}……"></textarea>
   <div class="row">
-    <button id="rec" type="button">按住说话</button>
+    ${voice ? `<button id="rec" type="button">按住说话</button>` : ""}
     <label class="filebtn" for="pic">给他看张图</label>
     <input id="pic" type="file" accept="image/*">
     <button id="send" class="send" type="button">投进信箱</button>
@@ -135,43 +171,20 @@ pic.addEventListener("change",function(){
   .catch(function(){fail();}).finally(function(){pic.value="";});
 });
 
-// 录音:按住说,松手投。Safari 出 audio/mp4,Chrome 出 audio/webm,信箱都认。
-var mr=null,chunks=[],mime="";
-function pickMime(){var c=["audio/mp4","audio/webm;codecs=opus","audio/webm"];
-  for(var i=0;i<c.length;i++)if(window.MediaRecorder&&MediaRecorder.isTypeSupported(c[i]))return c[i];
-  return "";}
-function recStop(){if(mr&&mr.state==="recording")mr.stop();rec.classList.remove("rec-on");rec.textContent="按住说话";}
-function recStart(ev){
-  ev.preventDefault();
-  mime=pickMime();
-  if(!mime){toast("这个浏览器不支持录音,打字吧");return;}
-  navigator.mediaDevices.getUserMedia({audio:true}).then(function(stream){
-    chunks=[];mr=new MediaRecorder(stream,{mimeType:mime});
-    mr.ondataavailable=function(e){if(e.data&&e.data.size)chunks.push(e.data);};
-    mr.onstop=function(){
-      stream.getTracks().forEach(function(t){t.stop()});
-      var blob=new Blob(chunks,{type:mime.split(";")[0]});
-      if(blob.size<800){toast("太短了,没录上");return;}
-      toast("在路上…");
-      fetch("/fuyan/write/media",{method:"POST",headers:{"content-type":blob.type},body:blob})
-      .then(function(r){toast(r.ok?"他会听到的":"没投进去,再试一次");})
-      .catch(function(){fail();});
-    };
-    mr.start();rec.classList.add("rec-on");rec.textContent="松手投出";
-  }).catch(function(){toast("麦克风没给权限");});
-}
-rec.addEventListener("touchstart",recStart,{passive:false});
-rec.addEventListener("touchend",function(e){e.preventDefault();recStop();},{passive:false});
-rec.addEventListener("mousedown",recStart);
-rec.addEventListener("mouseup",recStop);
-rec.addEventListener("mouseleave",recStop);
+${voice ? REC_SCRIPT : ""}
 })();
 </script>
 </body></html>`;
 }
 
 // inbox 是 fuyan-inbox.js 的 FuyanInbox 实例:两边共用同一只信箱。
-export function mountFuyanWrite(app, { key, inbox, log = () => {} }) {
+// who/sub/voice:收信人名字、副标题、要不要「按住说话」钮;缺省 = 傅言版原样。
+export function mountFuyanWrite(app, {
+  key, inbox, log = () => {},
+  who = "傅言",
+  sub = "想到什么就投进来,他来的时候先拆信。<br>打字、拍照、按住说话,都行。",
+  voice = true,
+}) {
   app.use("/fuyan/write", express.urlencoded({ extended: false, limit: "4kb" }));
   const sessions = new Map();
   let fails = [];
@@ -186,10 +199,10 @@ export function mountFuyanWrite(app, { key, inbox, log = () => {} }) {
 
   app.get("/fuyan/write", (req, res) => {
     if (!key) return res.status(404).end();
-    if (!authed(req)) { setHeaders(res); return res.status(401).send(loginPage()); }  // 登录页零脚本,CSP 不开 script
+    if (!authed(req)) { setHeaders(res); return res.status(401).send(loginPage(who)); }  // 登录页零脚本,CSP 不开 script
     const nonce = randomBytes(16).toString("base64");
     setHeaders(res, nonce);
-    res.send(page(nonce));
+    res.send(page(nonce, { who, sub, voice }));
   });
 
   app.post("/fuyan/write", (req, res) => {
@@ -198,12 +211,12 @@ export function mountFuyanWrite(app, { key, inbox, log = () => {} }) {
     if (authed(req)) return res.redirect(303, "/fuyan/write");
     const now = Date.now();
     fails = fails.filter((t) => now - t < FAIL_WINDOW_MS);
-    if (fails.length >= FAIL_LIMIT) { log("[fuyan-write] 429"); return res.status(429).send(loginPage("敲得太急了,10 分钟后再来")); }
+    if (fails.length >= FAIL_LIMIT) { log("[fuyan-write] 429"); return res.status(429).send(loginPage(who, "敲得太急了,10 分钟后再来")); }
     const supplied = typeof req.body?.key === "string" ? req.body.key : "";
     if (!safeEqual(supplied, key)) {
       fails.push(now);
       log("[fuyan-write] 暗号不对", fails.length, "/", FAIL_LIMIT);
-      return res.status(401).send(loginPage("暗号不对,再想想"));
+      return res.status(401).send(loginPage(who, "暗号不对,再想想"));
     }
     const token = randomUUID();
     sessions.set(token, now + SESSION_MS);

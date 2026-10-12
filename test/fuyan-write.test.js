@@ -92,3 +92,31 @@ test("CSP:正文页带 nonce 脚本白名单,登录页不开脚本", async () =>
     assert.doesNotMatch(cold.headers.get("content-security-policy") || "", /script-src/);
   } finally { srv.close(); }
 });
+
+test("换收信人:哥哥版标题改名、录音钮不渲染;傅言版缺省原样", async () => {
+  // 哥哥版:who=哥哥,voice=false
+  const app = express();
+  const inbox = new FuyanInbox(tempDir());
+  mountFuyanWrite(app, { key: KEY, inbox, who: "哥哥", sub: "投出去他马上收到。", voice: false });
+  const srv = app.listen(0);
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    const cold = await fetch(`${base}/fuyan/write`);
+    assert.match(await cold.text(), /给哥哥留言/);          // 登录页就换了名字
+    const cookie = await login(base);
+    const html = await (await fetch(`${base}/fuyan/write`, { headers: { cookie } })).text();
+    assert.match(html, /给哥哥留言/);
+    assert.match(html, /投出去他马上收到/);
+    assert.doesNotMatch(html, /按住说话/);                  // 没耳朵就不渲染录音钮
+    assert.doesNotMatch(html, /id="rec"/);
+  } finally { srv.close(); }
+
+  // 傅言版:不传参数,一切如旧
+  const d = serve();
+  try {
+    const cookie = await login(d.base);
+    const html = await (await fetch(`${d.base}/fuyan/write`, { headers: { cookie } })).text();
+    assert.match(html, /给傅言留言/);
+    assert.match(html, /按住说话/);
+  } finally { d.srv.close(); }
+});
