@@ -685,6 +685,11 @@ function handleEvent(ev) {
     if (ev.is_error || (ev.subtype && ev.subtype !== "success")) {
       pushReceipt(turn, "upstream-error");
       const reason = "cli_result_" + (ev.subtype || "error");
+      // 报错原文进日志(2026-10-15):cli_result_success 这个代号只说「CLI 收尾时标了 is_error」,
+      // 不说为什么——额度用尽、分类器拦截、鉴权失效全长这样,10-12 张辰、10-13 哥哥两案都卡在这。
+      // ev.result 在报错轮里是 CLI/接口给的错误说明,不是她的话也不是他的正文;截 300 字只进日志。
+      log("[claude] result error:", reason, JSON.stringify(String(ev.result ?? "").slice(0, 300)),
+        "api_error_status", ev.api_error_status ?? "-");
       // 撞车(闸门拦截/压缩边界的硬信号在本轮出现过)→ 温和复位;没有信号照旧停机。
       if (compactCollision(turn)) return compactCollisionHalt(reason);
       return blockRecovery(reason);
