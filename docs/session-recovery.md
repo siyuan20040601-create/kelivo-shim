@@ -86,6 +86,23 @@ next recovery — deletes the round's request ID so the exact same message can b
 resent, rejects the turn with a resend hint, and sends a rate-limited operator
 notice. The dead-turn watcher keeps its own escalation cadence.
 
+An upstream `Prompt is too long` response is also recoverable, but retrying the
+same native checkpoint would loop forever. The shim therefore retires (without
+deleting) that checkpoint, creates a bounded handoff from the most recent
+application-confirmed user/assistant pairs, keeps the compact-gate transcript,
+and starts a fresh native session on the exact resend. The failed input is not
+included in the handoff and its request ID is forgotten. The retired checkpoint
+remains on the private volume for manual recovery. The handoff is prepended to
+the first stream-json user input rather than a CLI argument, so a confirmed tail
+larger than Linux's roughly 128 KiB per-argument limit cannot trigger `E2BIG`.
+Its actual serialized size is capped at 60 KiB (rather than counting only
+message text), leaving room for the CLI's system and tool prompts. Older
+handoffs are bounded automatically on startup. If the upstream still rejects
+that first recovery request as too long, the shim halves the handoff and admits
+the exact request ID again instead of entering a terminal recovery failure.
+After that first successful native checkpoint, the handoff is already part of
+the transcript and is cleared from durable state to prevent double injection.
+
 Durable state is pruned every committed round: fallback history is trimmed to a
 recent tail (marking it incomplete, which disables only the fallback; native
 checkpoints remain the recovery path), and completed/uncertain request IDs

@@ -15,10 +15,10 @@ import fs from "fs";
 import path from "path";
 import { spawn, execFileSync } from "child_process";
 import { randomUUID } from "crypto";
-import { splitVoiceSegments, ttsOgg } from "./voice.js";
+import { splitVoiceSegments, ttsOgg, sttText, simpleEarLine } from "./voice.js";
 import { splitStickerSegments, loadStickers, saveStickers } from "./stickers.js";
 import { splitReactionSegments, canonicalReaction } from "./reactions.js";
-import { prefixFromMessageStart, windowPct, DEFAULT_WINDOW_LIMIT } from "./window.js";
+import { prefixFromMessageStart, windowPct, windowLimitForModel, DEFAULT_WINDOW_LIMIT, resolveContextModel, upstreamModelName } from "./window.js";
 import { tgEsc, chunkForHtml } from "./tg-chunk.js";
 import {
   gateDecision, GATE_REASON, trimTranscript, renderReplay,
@@ -48,6 +48,7 @@ import { mountHomePage } from "./home-page.js";
 import { guardSpeech } from "./speech-guard.js";
 import { ThresholdState, DEFAULT_THRESHOLD_FILE } from "./window-threshold-state.js";
 import { mountWindowAdmin } from "./window-admin.js";
+import { mountSessionAdmin } from "./session-admin.js";
 
 // ⚠️ 必须在任何网络请求之前执行(2026-08-19 事故)
 // 这台容器**没有 IPv6 出口**(直连 telegram 的 v6 地址返回 ENETUNREACH),而解析结果里
@@ -66,10 +67,12 @@ process.env.TZ = process.env.TZ || "Asia/Shanghai";
 
 const PORT = process.env.PORT || 8787;
 const SHIM_KEY = process.env.SHIM_KEY || "";
-const MODEL = process.env.BRAIN_MODEL || "claude-opus-4-6";
-// 可选模型列表(Kelivo 模型页会全部列出;切模型=进程重启=窗口重置,先归档再切)
+const resolveModel = (model) => resolveContextModel(model, process.env.OPUS_46_CONTEXT);
+const MODEL = resolveModel(process.env.BRAIN_MODEL || "claude-opus-4-6");
+// 切模型会重启 CLI，并续接已确认的原生会话。1M 是按部署显式开启的选项。
 const MODELS = (process.env.BRAIN_MODELS || "claude-opus-4-6,claude-opus-4-8,claude-fable-5")
-  .split(",").map((s) => s.trim()).filter(Boolean);
+  .split(",").map((s) => resolveModel(s.trim())).filter(Boolean);
+if (MODELS.includes("claude-opus-4-6") && !MODELS.includes("claude-opus-4-6[1m]")) MODELS.push("claude-opus-4-6[1m]");
 if (!MODELS.includes(MODEL)) MODELS.unshift(MODEL);
 const EFFORT = process.env.THINK_EFFORT || "low";
 // 按模型覆盖思考深度,格式 "model=effort,model=effort";没写的用 EFFORT
@@ -77,7 +80,11 @@ const EFFORT_OVERRIDES = Object.fromEntries(
   (process.env.THINK_EFFORT_OVERRIDES || "claude-fable-5=low")
     .split(",").map((s) => s.split("=").map((x) => x.trim())).filter((p) => p[0] && p[1])
 );
-const effortFor = (model) => EFFORT_OVERRIDES[model] || EFFORT;
+const effortFor = (model) => {
+  const selected = sessions?.state.selection;
+  return selected && resolveModel(selected.model) === model ? selected.effort
+    : EFFORT_OVERRIDES[model] || EFFORT_OVERRIDES[upstreamModelName(model)] || EFFORT;
+};
 const CLAUDE_BIN = process.env.CLAUDE_BIN || "claude";
 const MCP_CONFIG = process.env.MCP_CONFIG || ".mcp.json";
 const FORWARD_THINKING = process.env.FORWARD_THINKING !== "0";
@@ -145,8 +152,13 @@ catch (e) {
 }
 let nativeSessionId = null, resumeExpectedId = null, recoveryTimer = null;
 let resumeSupported = null;
+let sessionRevision = randomUUID(), sessionControlBusy = false, retiringProc = null, pendingUserInputs = 0, scheduledSessionTasks = 0;
+function scheduleSessionTask(fn) {
+  scheduledSessionTasks++;
+  setTimeout(() => { scheduledSessionTasks--; fn(); }, 0);
+}
 const recoveryStatus = () => ({ enabled: !!sessionDir, phase: recovery.phase, mode: recovery.mode, error: recovery.error });
-const internalReady = () => !sessionDir || (recovery.phase === "ready" && !!nativeSessionId && !!proc);
+const internalReady = () => !sessionControlBusy && (!sessionDir || (recovery.phase === "ready" && !!nativeSessionId && !!proc));
 function rejectSink(sink, message, status = 503) {
   // Internal sinks must never turn a failed round into a normal/pushed reply.
   if (sink?.error) sink.error(message, status);
@@ -181,29 +193,76 @@ function blockRecovery(reason) {
 // 存档点没有推进,这一轮等于没发生过,下一条真实消息会照常恢复原窗口。
 // 当前轮的去重 key 一并删掉 —— 空转 = 她的话没被回答,原样重发必须能进来。
 let lastHaltNoticeAt = 0;
-function haltRound(reason) {
+function resetRound(reason, {
+  currentMessage,
+  queuedMessage,
+  notice,
+} = {}) {
   if (recovery.phase === "failed") return;
-  recovery.phase = "pending"; recovery.mode = null;
+  recovery.phase = sessionDir ? "pending" : "disabled"; recovery.mode = null; recovery.error = null;
   clearTimeout(recoveryTimer);
-  log("[session] halt round:", reason);
+  log("[session] reset round:", reason);
   if (turn) {
     try { sessions?.forget(turn.key); } catch { log("[session] failed to clear request id"); }
-    rejectSink(turn.sse, "这一轮没有跑起来(空响应),你刚才那条消息没有被回答 —— 原样重发一次就行。");
+    rejectSink(turn.sse, currentMessage || "这一轮没有跑起来,你刚才那条消息没有被回答 —— 原样重发一次就行。");
     turn = null;
   }
   busy = false;
-  for (const item of queue.splice(0)) rejectSink(item.sse, "上一轮空转,这条消息没有发送,请重发。");
+  for (const item of queue.splice(0)) rejectSink(item.sse, queuedMessage || "上一轮没有跑完,这条消息没有发送,请重发。");
   const old = proc; proc = null; nativeSessionId = null;
   old?.kill();
   // 轻量知会 + 30 分钟节流:偶发一次是线路抖,连续出现她该知道。连续空转的
   // 升级报警仍由 deadWatch 按它自己的节奏负责,这里不抢它的活。
   if (Date.now() - lastHaltNoticeAt > 30 * 60000) {
     lastHaltNoticeAt = Date.now();
-    tgSend(
+    tgSend(notice ||
       `⚠️ 刚才一轮空转(${reason}),已自动复位,窗口没有丢。` +
       `偶发一次多半是线路抖动;反复出现的话,可能是凭据或代理出了问题。`
     ).catch((e) => log("[tg-err]", e.message));
   }
+}
+function haltRound(reason) {
+  return resetRound(reason, {
+    currentMessage: "这一轮没有跑起来(空响应),你刚才那条消息没有被回答 —— 原样重发一次就行。",
+    queuedMessage: "上一轮空转,这条消息没有发送,请重发。",
+  });
+}
+function apiErrorDetail(ev) {
+  const raw = typeof ev?.result === "string" ? ev.result
+    : ev?.result == null ? "上游没有返回错误详情" : JSON.stringify(ev.result);
+  return String(raw).replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 800);
+}
+function haltApiError(ev) {
+  const detail = apiErrorDetail(ev);
+  const status = ev?.api_error_status == null ? "" : ` (${String(ev.api_error_status).slice(0, 40)})`;
+  log("[upstream] API error" + status + ":", detail);
+  if (sessionDir && /prompt is too long/i.test(detail)) {
+    let handoff, retryingHandoff = false;
+    try {
+      retryingHandoff = !!sessions.state.handoff && !sessions.state.sessionId;
+      handoff = retryingHandoff
+        ? sessions.shrinkHandoff("handoff_prompt_too_long")
+        : sessions.rollover("cli_prompt_too_long");
+    }
+    catch (e) { return blockRecovery(sessionReason(e)); }
+    log(retryingHandoff
+      ? "[session] recovery handoff still oversized; reduced"
+      : "[session] oversized native checkpoint retired; handoff", handoff);
+    return resetRound("cli_prompt_too_long", {
+      currentMessage: retryingHandoff
+        ? "恢复尾部仍超过了上游本次实际可接受的长度，已自动缩小并保留旧检查点备份；请原样重发刚才这条消息。"
+        : "旧会话恢复时超过了上游实际可接受的请求长度。旧检查点已保留备份，最近已确认的对话已安全续接到新窗口；请原样重发刚才这条消息。",
+      queuedMessage: "旧会话正在安全缩减并续接，这条消息没有发送，请重发。",
+      notice: retryingHandoff
+        ? "⚠️ 恢复尾部仍被上游判定 Prompt is too long，已自动减半并保留旧检查点备份；原消息可直接重发。"
+        : "⚠️ 旧原生会话被上游判定 Prompt is too long。已保留旧检查点，并把最近已确认对话续接到新窗口；原消息可直接重发。",
+    });
+  }
+  return resetRound("cli_api_error", {
+    currentMessage: `上游 API 拒绝了这一轮${status}：${detail}。窗口已自动回滚到上一条确认存档点；请原样重发一次。`,
+    queuedMessage: "上一轮被上游 API 拒绝,这条消息没有发送,请重发。",
+    notice: `⚠️ 上游 API 刚才拒绝了一轮${status},服务已自动复位,窗口没有丢。\n${detail}`,
+  });
 }
 // 压缩撞车复位(2026-10-10,10-09 深夜两次停机的修补):压缩或闸门拦截撞上了
 // 正在跑的回合 —— 来历清楚的事故,不该全线停机逼她半夜去点 Restart。
@@ -237,7 +296,7 @@ function compactCollisionHalt(reason) {
   ).catch((e) => log("[tg-err]", e.message));
   // 自愈:归档轮带 allowRecover,允许它自己把会话从检查点恢复回来(恢复流程本身
   // 仍是失败即停的那套校验,所以这不放松任何底线,只是不用等她的消息来当钥匙)。
-  if (WINDOW_AUTO_ARCHIVE) setTimeout(() => autoArchiveTurn(windowPct(windowTokens, windowLimitNow()), "collision"), 0);
+  if (WINDOW_AUTO_ARCHIVE) scheduleSessionTask(() => autoArchiveTurn(windowPct(windowTokens, windowLimitNow()), "collision"));
 }
 
 // replace 模式下锚点已并入正文,SOUL_ANCHOR 不再参与组装 —— 有人设了它却没生效是最难查的那种。
@@ -255,14 +314,21 @@ if (SYSTEM_PROMPT_MODE === "replace" && process.env.SOUL_ANCHOR !== undefined)
 //   2. 窗口用量到 WINDOW_WARN_PCT 就提醒她归档换窗 —— 摘要瘦身之后,「上次归档到现在」
 //      这一段只存在于窗口里,不及时归档就真的没了。
 const COMPACT_HOOK = process.env.COMPACT_HOOK !== "0";
-const WINDOW_LIMIT = +(process.env.WINDOW_LIMIT || DEFAULT_WINDOW_LIMIT);
+const WINDOW_LIMIT_OVERRIDE = +(process.env.WINDOW_LIMIT || 0);
+const modelWindowLimit = () => windowLimitForModel(spawnedModel || MODEL);
+// 线上从 200k 升到 1M 时往往还留着旧默认 WINDOW_LIMIT=167000。这个**恰好等于旧默认**
+// 的值视为历史残留并随模型迁移；其余显式数值仍是有意覆盖，原样尊重。
+const staleLegacyWindowOverride = () =>
+  WINDOW_LIMIT_OVERRIDE === DEFAULT_WINDOW_LIMIT && modelWindowLimit() > DEFAULT_WINDOW_LIMIT;
+const configuredWindowLimit = () => WINDOW_LIMIT_OVERRIDE > 0 && !staleLegacyWindowOverride()
+  ? WINDOW_LIMIT_OVERRIDE
+  : modelWindowLimit();
 // 压缩线的真实来源(交接邮件 §2):CLI 开机会发 autocompact_state,带本会话**真实**的
-// 触发阈值 —— 比我们按 200k 公式猜的准(模型上限变了也不用改配置)。没收到之前,
-// 配置值也要夹回 200k 公式线:残留的 1M 旧配置不能让监控上限虚高、提醒永远不响。
-// 只有 CLI 自己确认了更大的阈值(真·扩展上下文),才按确认值放大。
+// 触发阈值 —— 比我们按模型公式猜的准。没收到之前,按当前模型的上下文上限计算:
+// 旧模型走 167k；1M 的 claude-opus-5-5 走 967k。显式 WINDOW_LIMIT 可覆盖。
 let cliThreshold = null; // CLI 报告的 autocompact 触发线(token)
 const windowLimitNow = () =>
-  cliThreshold > 0 ? Math.min(WINDOW_LIMIT, cliThreshold) : Math.min(WINDOW_LIMIT, DEFAULT_WINDOW_LIMIT);
+  cliThreshold > 0 ? Math.min(configuredWindowLimit(), cliThreshold) : configuredWindowLimit();
 // 每个正常用户轮次的「验真回执」:只有元数据(模型名/档位/是否见到思考与签名/时长),
 // 不存任何聊天正文、思考正文或签名正文。内存环形,最多 20 条,/admin/window 展示。
 const receipts = [];
@@ -273,7 +339,7 @@ function pushReceipt(t, status) {
     requestedModel: t.requestedModel || null, configuredModel: spawnedModel,
     upstreamModel: t.upstreamModel || null,
     effectiveEffort: effortFor(spawnedModel),
-    effortSource: EFFORT_OVERRIDES[spawnedModel] ? "按模型覆盖" : "全局默认",
+    effortSource: sessions?.state.selection ? "会话管理页" : EFFORT_OVERRIDES[spawnedModel] || EFFORT_OVERRIDES[upstreamModelName(spawnedModel)] ? "按模型覆盖" : "全局默认",
     thinkingSeen: !!t.thinkingSeen, signatureSeen: !!t.signatureSeen,
     signatureLength: t.signatureLength || 0,
     startedAt: t.startedAt, completedAt: Date.now(), status,
@@ -440,7 +506,11 @@ function replayTurn(entries = transcript) {
 
 // ---- 常驻 claude 进程 --------------------------------------------------------
 let proc = null, outBuf = "", busy = false;
-let spawnedSystem = sessions?.state.context?.system || "", spawnedModel = sessions?.state.context?.model || MODEL;
+// Confirmed fallback/handoff history can be larger than Linux's per-argument
+// exec limit (~128 KiB). Keep it out of argv and prepend it to the first
+// stream-json user input instead; stdin has no such limit.
+let recoveryHistory = "";
+let spawnedSystem = sessions?.state.context?.system || "", spawnedModel = resolveModel(sessions?.state.selection?.model || sessions?.state.context?.model || MODEL);
 // 实际生效的模式(replace 可能因 CLI 不支持而降级)。spawn 之前是 null ——
 // /debug 那里如实报「还没起进程」,不要让面板显示一个还没验证过的 replace(手册 §9:
 // 一个看起来对、其实还没生效的读数,比没有读数更能把人带沟里)。
@@ -473,6 +543,8 @@ function spawnClaude(kelivoSystem, model) {
   // ?? 而非 ||:崩溃自动重启时(ensureProc 无参调用)沿用上一次的世界书,别拿空的顶上
   spawnedSystem = kelivoSystem ?? spawnedSystem;
   spawnedModel = model || spawnedModel || MODEL;
+  // autocompact_state 属于当前 CLI 进程/模型；重启或切模型后必须重新等实报。
+  cliThreshold = null;
   const prompt = buildPromptArgs({
     mode: SYSTEM_PROMPT_MODE,
     worldbook: spawnedSystem,
@@ -482,11 +554,7 @@ function spawnClaude(kelivoSystem, model) {
     anchor: SOUL_ANCHOR, base: SYSTEM_PROMPT, hardRule: HARD_RULE,
   });
   promptMode = prompt.mode;
-  if (restored.history) {
-    const i = prompt.args.indexOf("--append-system-prompt");
-    if (i >= 0) prompt.args[i + 1] += restored.history;
-    else prompt.args.push("--append-system-prompt", restored.history);
-  }
+  recoveryHistory = restored.history || "";
   for (const n of prompt.notes) log("[sysprompt]", n);
   const args = [
     "-p",
@@ -510,10 +578,14 @@ function spawnClaude(kelivoSystem, model) {
   // Legacy mode retains its original compact-replay behavior.
   const carry = !sessionDir && COMPACT_REPLAY && dirty && transcript.length ? transcript.slice() : null;
   const savedGate = sessionDir && restored.kind !== "fresh" ? sessions.state.gate : null;
-  windowTokens = savedGate?.windowTokens || 0; windowWarned = false; windowAutoArchived = false; compactions = 0; lastCompactAt = null; lastCompactPre = 0;
+  // A history/handoff restore starts a genuinely fresh native context. Keep
+  // the unarchived transcript, but do not carry the retired window's token
+  // count into the new process.
+  windowTokens = restored.kind === "native" ? (savedGate?.windowTokens || 0) : 0;
+  windowWarned = false; windowAutoArchived = false; compactions = 0; lastCompactAt = null; lastCompactPre = 0;
   dirty = savedGate?.dirty || false; compactBlocks = 0; archiveAttempts = 0; transcript = savedGate?.transcript || [];
   lastArchiveAt = savedGate?.lastArchiveAt || null;
-  if (carry) { log("[replay] 换窗时还有未归档内容,接进新窗口补档"); setTimeout(() => replayTurn(carry), 0); }
+  if (carry) { log("[replay] 换窗时还有未归档内容,接进新窗口补档"); scheduleSessionTask(() => replayTurn(carry)); }
   // 上游凭据:设了长期令牌就直连订阅,否则照旧经 CPA 中转。
   // ⚠️ 直连必须连 ANTHROPIC_AUTH_TOKEN/BASE_URL 一起摘 —— 它们优先级更高,
   //    不摘就会静默压过长期令牌(理由与实测见 auth-env.js 顶部)。
@@ -682,7 +754,13 @@ function handleEvent(ev) {
   }
   if (ev.type === "result") {
     if (turn.committing) return;
-    if (ev.is_error || (ev.subtype && ev.subtype !== "success")) {
+    // Agent SDK 的 result/subtype=success 仍可能带 is_error=true：它表示这一次 API
+    // 请求被上游拒绝，并不表示 native 会话损坏。回滚本轮后即可恢复，不能永久停机。
+    if (ev.subtype === "success" && ev.is_error === true) {
+      pushReceipt(turn, "upstream-error");
+      return haltApiError(ev);
+    }
+    if (ev.is_error === true || (ev.subtype && ev.subtype !== "success")) {
       pushReceipt(turn, "upstream-error");
       const reason = "cli_result_" + (ev.subtype || "error");
       // 报错原文进日志(2026-10-15):cli_result_success 这个代号只说「CLI 收尾时标了 is_error」,
@@ -747,7 +825,7 @@ function handleEvent(ev) {
     if (turn.kind === "archive" && !archivedOk) {
       const src = turn.archiveSrc || "window";
       log("[archive] 这一轮没写进 OB(第", archiveAttempts, "次尝试)");
-      if (archiveAttempts < ARCHIVE_MAX_ATTEMPTS) setTimeout(() => autoArchiveTurn(windowPct(windowTokens, windowLimitNow()), src), 0);
+      if (archiveAttempts < ARCHIVE_MAX_ATTEMPTS) scheduleSessionTask(() => autoArchiveTurn(windowPct(windowTokens, windowLimitNow()), src));
       else tgSend(
         "⚠️ 让他自动归档试了两次都没成功写进 OB(可能是记忆服务出问题了)。\n" +
         "压缩不会再被一直拦着,这段有丢失风险 —— 要不要你亲口让他存一次?"
@@ -766,7 +844,10 @@ function handleEvent(ev) {
       // 撞车轮的现场被压缩/闸门合法改写过,「最后一条 user 必须是她的原话」这条
       // 对不上是预期而非事故 —— 跳过 input 对账(传 undefined),尾部「正文确实落盘」
       // 的硬校验照旧跑,完整性不放水。没撞车的轮一个字不松。
-      id: nativeSessionId, input: compactCollision(finished) ? undefined : finished.input,
+      id: nativeSessionId,
+      input: compactCollision(finished) ? undefined : finished.input,
+      nativeInput: compactCollision(finished) ? undefined : finished.nativeInput,
+      clearHandoff: finished.recoveryInjected,
       output: finished.fullText,
       images: finished.images, key: finished.key, usage,
       context: { system: spawnedSystem, model: spawnedModel },
@@ -800,6 +881,7 @@ function recordTranscript(role, text) {
   transcript = trimTranscript(transcript, COMPACT_REPLAY_MAX_CHARS);
 }
 function enqueue(item) {
+  if (sessionControlBusy) return rejectSink(item.sse, "正在准备会话，请稍后重发这条消息。", 409);
   if (recovery.phase === "failed") return rejectSink(item.sse, "会话未就绪：" + recovery.error);
   // allowRecover:撞车自愈的归档轮专用 —— 允许内部轮自己触发恢复流程(恢复校验
   // 本身仍是失败即停,底线不动),其余内部轮照旧等她的消息来当钥匙。
@@ -813,9 +895,10 @@ function pump() {
   if (busy || !queue.length) return;
   const item = queue.shift();
   busy = true;
+  sessionRevision = randomUUID();
 
   // 世界书或模型变了就重启进程再喂(让新设定/新模型生效)
-  const wantModel = item.model || spawnedModel;
+  const wantModel = sessions?.state.selection ? resolveModel(sessions.state.selection.model) : item.model || spawnedModel;
   if (proc && (item.system !== spawnedSystem || wantModel !== spawnedModel)) { try { proc.kill(); } catch {} proc = null; }
   try { ensureProc(item.system, wantModel); }
   catch (e) { const reason = sessionReason(e); rejectSink(item.sse, "恢复失败：" + reason); blockRecovery(reason); return; }
@@ -831,9 +914,16 @@ function pump() {
   // 原文留存(压缩溜过去时的补档素材)。系统注入的轮次(自主时间/归档请求/回放)不记 ——
   // 它们不是他们俩说的话,记了只会挤掉真正该留的内容。
   if (turn.kind === "user") recordTranscript("user", item.text);
-  const content = item.images && item.images.length
-    ? [{ type: "text", text: item.text }, ...item.images]
+  const injected = recoveryHistory;
+  recoveryHistory = ""; // Exactly once per fresh CLI process; the transcript persists it after success.
+  const nativeText = injected
+    ? injected + "\n\n[Current user message]\n" + item.text
     : item.text;
+  turn.nativeInput = nativeText;
+  turn.recoveryInjected = !!injected;
+  const content = item.images && item.images.length
+    ? [{ type: "text", text: nativeText }, ...item.images]
+    : nativeText;
   // Native --resume restores its transcript before interpreting this input.
   // No inference output is accepted until the CLI confirms the expected session.
   proc.stdin.write(JSON.stringify({ type: "user", message: { role: "user", content } }) + "\n");
@@ -914,7 +1004,7 @@ app.get("/debug", (_q, r) => r.json({
   },
   // 窗口离自动压缩还有多远 + 压缩到底发生过没有(排查时先看这里)
   window: {
-    tokens: windowTokens, limit: windowLimitNow(), configuredLimit: WINDOW_LIMIT, cliThreshold,
+    tokens: windowTokens, limit: windowLimitNow(), configuredLimit: configuredWindowLimit(), cliThreshold,
     pct: windowPct(windowTokens, windowLimitNow()), warnPct: WINDOW_WARN_PCT, warned: windowWarned,
     autoArchive: WINDOW_AUTO_ARCHIVE, archivePct: WINDOW_ARCHIVE_PCT, autoArchived: windowAutoArchived,
     compactHook: COMPACT_HOOK, compactions,
@@ -932,7 +1022,7 @@ app.get("/debug", (_q, r) => r.json({
     lastCollisionAt: lastCollisionAt ? new Date(lastCollisionAt).toISOString() : null,
   },
   voice: { ready: voiceReady(), model: voiceCfg.modelId, settings: voiceSettingsOf(voiceCfg) },
-  ears: { ready: earsReady(), auth: !!EARS_TOKEN },   // 语音消息能否听出语气
+  ears: { ready: earsReady(), auth: !!EARS_TOKEN, mode: earsReady() ? "full" : (EL_KEY ? "simple" : "off") },   // full=字+语气;simple=只转字;off=聋
   stickers: { count: stickerNames().length },         // 表情包图库有几张
   // 出站兜底:pending>0 = 有他的话卡在路上还没送到她手机(排查「他怎么不回我」第一眼看这里)
   outbox: { pending: outbox.size() },
@@ -980,9 +1070,13 @@ function ccVersion() {
   return ccVersionCache;
 }
 function adminSnapshot() {
+  const configuredLimit = configuredWindowLimit();
   return {
-    tokens: windowTokens, limit: windowLimitNow(), configuredLimit: WINDOW_LIMIT,
-    limitSource: cliThreshold ? "CLI 实报(autocompact_state)" : "200k 公式线(CLI 尚未报告)",
+    tokens: windowTokens, limit: windowLimitNow(), configuredLimit,
+    limitSource: cliThreshold ? "CLI 实报(autocompact_state)"
+      : staleLegacyWindowOverride() ? "旧 167k 配置已按 1M 模型迁移(CLI 尚未报告)"
+      : WINDOW_LIMIT_OVERRIDE > 0 ? "WINDOW_LIMIT 配置线(CLI 尚未报告)"
+      : configuredLimit > 167000 ? "1M 模型公式线(CLI 尚未报告)" : "200k 模型公式线(CLI 尚未报告)",
     warnPct: WINDOW_WARN_PCT, archivePct: WINDOW_ARCHIVE_PCT,
     warned: windowWarned, archived: windowAutoArchived,
     compactions, lastCompactAt, lastCompactPre,
@@ -994,6 +1088,70 @@ function adminSnapshot() {
 }
 if (SHIM_KEY) mountWindowAdmin(app, { key: SHIM_KEY, snapshot: adminSnapshot, log });
 else log("[admin] SHIM_KEY 未设置,/admin/window 不挂载");
+
+// Session actions are separate from the read-only progress page. Holding this
+// lock across child shutdown prevents a second CLI from opening the same file.
+const controlIsBusy = () => sessionControlBusy || !!retiringProc || busy || !!turn || queue.length > 0 ||
+  pendingUserInputs > 0 || scheduledSessionTasks > 0 || replayPending || recovery.phase === "restoring";
+function sessionControlSnapshot() {
+  return { enabled: !!sessions?.enabled, phase: recovery.phase, busy: controlIsBusy(),
+    revision: sessionRevision, model: spawnedModel, effort: effortFor(spawnedModel),
+    pinned: !!sessions?.state.selection, models: [...new Set([spawnedModel, ...MODELS])] };
+}
+async function stopSessionProcess() {
+  const old = proc;
+  proc = null; // Old callbacks must not touch the next session.
+  if (!old || old.exitCode !== null || old.signalCode !== null) return;
+  retiringProc = old;
+  await new Promise((resolve, reject) => {
+    let timeout, force;
+    const done = () => { retiringProc = null; clearTimeout(timeout); clearTimeout(force); resolve(); };
+    old.once("close", done);
+    force = setTimeout(() => old.kill("SIGKILL"), 3000);
+    timeout = setTimeout(() => reject(new Error("cli_stop_timeout")), 5000);
+    old.kill();
+  });
+}
+async function controlSession({ action, revision, model, effort }) {
+  if (!sessions?.enabled) return { ok: false, status: 503, message: "会话存储不可用，操作未执行。" };
+  if (controlIsBusy()) return { ok: false, message: "后台正在回复、恢复、压缩或调用工具，请等这一轮结束后再试。" };
+  if (revision !== sessionRevision) return { ok: false, message: "会话状态已变化，请刷新后重新确认。" };
+  model = typeof model === "string" ? resolveModel(model) : "";
+  if (action === "fresh" && (!sessionControlSnapshot().models.includes(model) || !["low", "medium", "high", "max"].includes(effort))) {
+    return { ok: false, status: 400, message: "请选择列表中的模型与思考档位。" };
+  }
+  sessionControlBusy = true;
+  try {
+    if (action === "fresh") {
+      sessions.startFresh({ model, effort, system: spawnedSystem });
+      spawnedModel = model;
+    }
+    sessionRevision = randomUUID();
+    clearTimeout(recoveryTimer);
+    await stopSessionProcess();
+    // Validate a preserved checkpoint now. A corrupt checkpoint must never be
+    // silently converted into an empty session by the restart button.
+    if (action === "restart") sessions.restore();
+    nativeSessionId = null; resumeExpectedId = null; recoveryHistory = ""; outBuf = "";
+    recovery.phase = "pending"; recovery.mode = null; recovery.error = null;
+    cliThreshold = null; promptMode = null;
+    if (action === "fresh") {
+      windowTokens = 0; windowWarned = false; windowAutoArchived = false;
+      compactions = 0; lastCompactAt = null; lastCompactPre = 0;
+      dirty = false; compactBlocks = 0; archiveAttempts = 0; transcript = []; lastArchiveAt = null;
+    }
+    log("[session-admin]", action, "prepared");
+    return { ok: true, message: action === "fresh"
+      ? "旧会话已备份，下一段的模型与档位已保存。现在可以从 Telegram 或 Kelivo 发出下一条消息。"
+      : "当前会话已保留，连接已准备好。下一条真实消息会续接已确认的历史。" };
+  } catch (e) {
+    // A failed pre-commit backup leaves the current running session usable.
+    if (!proc) { recovery.phase = "failed"; recovery.error = sessionReason(e); nativeSessionId = null; }
+    log("[session-admin] failed", sessionReason(e));
+    return { ok: false, status: 503, message: "操作未完成，旧会话资料仍保留。请检查会话存储或连接后再试。" };
+  } finally { sessionControlBusy = false; }
+}
+if (SHIM_KEY) mountSessionAdmin(app, { key: SHIM_KEY, snapshot: sessionControlSnapshot, control: controlSession, log });
 
 // 家门口 /home(home-page.js):「欢迎回家,安安」+ 各房间的真实灯火。
 // 与管理页同一把钥匙、同一套只读纪律;快照里只有元数据,没有任何正文。
@@ -1532,6 +1690,7 @@ async function tgFetchSticker(m) {
 // 结果贴在这条消息上一起进窗口。ears 没配或挂了都只是少一层信息,消息本身不丢。
 const EARS_URL = (process.env.EARS_URL || "").replace(/\/+$/, "");
 const EARS_TOKEN = process.env.EARS_TOKEN || "";
+const EARS_STT_MODEL = process.env.EARS_STT_MODEL || "scribe_v1"; // 简版耳朵的转写模型
 const earsReady = () => !!EARS_URL;
 
 // 她发来的文件(document)。⚠️ Telegram 的 bot 下载上限是 20MB,超了 getFile 直接失败,
@@ -1657,13 +1816,17 @@ async function handleTgMessage(m) {
   if (m.voice || m.audio) {
     // 转写要几秒,先让她看到「正在听」而不是干等
     tgApi("sendChatAction", { chat_id: tgChatId, action: "typing" }).catch(() => {});
+    // 耳朵分两档:完整版(EARS_URL,字+语气+声音基线)优先;没盖那栋楼时,
+    // 简版用 TTS 同一把 ElevenLabs 钥匙转写,只出字(2026-10-10「先弄简单版」)。
+    // 完整版一上线自动接管,这里不用再动。
     let note;
-    if (!earsReady()) note = "(她发来一条语音——耳朵还没接上,我听不到内容)";
+    if (!earsReady() && !EL_KEY) note = "(她发来一条语音——耳朵还没接上,我听不到内容)";
     else {
       try {
         const ogg = await tgFetchVoice(m);
-        note = ogg ? voiceLine(await earsListen(ogg))
-                   : "(她发来一条语音,但没能取到音频)";
+        if (!ogg) note = "(她发来一条语音,但没能取到音频)";
+        else if (earsReady()) note = voiceLine(await earsListen(ogg));
+        else note = simpleEarLine(await sttText({ ogg, apiKey: EL_KEY, modelId: EARS_STT_MODEL }));
       } catch (e) {
         log("[ears-err]", e.message);
         note = "(她发来一条语音,但这次没听清)";   // 降级:宁可少信息,不丢消息
@@ -2178,11 +2341,14 @@ function handleMessages(req, res) {
   const system = systemToText(body.system);
   const stream = body.stream !== false;
   // Kelivo 选的模型;不在名单里(或没传)就沿用当前模型
-  const model = MODELS.includes(body.model) ? body.model : spawnedModel;
+  const requestedModel = resolveModel(body.model);
+  const model = sessions?.state.selection ? resolveModel(sessions.state.selection.model)
+    : MODELS.includes(requestedModel) ? requestedModel : spawnedModel;
   const key = requestKey(body, req.get("idempotency-key") || req.get("x-shim-message-id") || "");
   const sse = stream ? makeSSE(res) : makeCollector(res);
   // 急停 / 看活儿:Kelivo 这边同样管用。⚠️ 这条别删 —— 她在哪个前端说「停」都该停,
   // 一个安全阀只有一半入口有,等于没有。
+  pendingUserInputs++;
   (async () => {
     const ctl = images.length ? null : await handsControlText(text);
     if (ctl === null) return submitTurn(text, images, sse, { system, model, src: "kelivo", key, requestedModel: body.model || null });
@@ -2192,7 +2358,7 @@ function handleMessages(req, res) {
   })().catch((e) => {
     log("[hands-ctl-err]", e.message);
     submitTurn(text, images, sse, { system, model, src: "kelivo", key });
-  });
+  }).finally(() => { pendingUserInputs--; });
 }
 
 // Kelivo 的 Claude 类型 Base URL 填 /v1 会拼成 /v1/messages;填根则是 /messages。两个都接。

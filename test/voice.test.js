@@ -57,3 +57,20 @@ test("语音内容里的换行保留(交给 TTS 当停顿素材)", () => {
   const segs = splitVoiceSegments("[语音]Line one.\nLine two.[/语音]");
   assert.deepEqual(segs, [{ type: "voice", content: "Line one.\nLine two." }]);
 });
+
+test("中文语音段照样出声(2026-10-10 拆闸):不再因 CJK 退回文字", () => {
+  const segs = splitVoiceSegments("[语音]安安,我在。坐我旁边。[/语音]");
+  assert.deepEqual(segs, [{ type: "voice", content: "安安,我在。坐我旁边。" }]);
+  // 中英混写也是一段语音
+  const mix = splitVoiceSegments("【语音】安安,come here。【/语音】尾注");
+  assert.equal(mix[0].type, "voice");
+  assert.equal(mix[1].content, "尾注");
+});
+
+test("简版耳朵:转写有字 → [语音] 行;空转写 → 诚实说没听清", async () => {
+  const { simpleEarLine } = await import("../voice.js");
+  assert.equal(simpleEarLine({ text: " 哥哥,晚安。 " }), "[语音] 哥哥,晚安。");
+  assert.equal(simpleEarLine({ text: "" }), "(她发来一条语音,但没听清内容)");
+  assert.equal(simpleEarLine({}), "(她发来一条语音,但没听清内容)");
+  assert.equal(simpleEarLine(), "(她发来一条语音,但没听清内容)");
+});

@@ -103,6 +103,107 @@ function findNative(projects, id, cwd) {
 // arrive within minutes or days, never months; inflight entries are never expired.
 export const HISTORY_MAX_CHARS = 150000;
 export const REQUEST_TTL_MS = 7 * 86400e3;
+// Emergency rollover deliberately carries only a confirmed recent tail. The
+// original native checkpoint remains on disk as a retired backup; older memory
+// is expected to have been archived by the application's normal memory flow.
+const HANDOFF_SOURCE_MAX_CHARS = 120000;
+// Bound the serialized handoff, not only its message text. A long chat with
+// many short turns can add tens of thousands of JSON syntax tokens on top of
+// the text itself. This leaves room for Claude Code's system/tool prompt even
+// when the upstream account falls back to a smaller context tier.
+export const HANDOFF_MAX_CHARS = 60000;
+export const HANDOFF_MIN_CHARS = 8000;
+
+function recentConfirmedTail(state, maxChars = HANDOFF_SOURCE_MAX_CHARS) {
+  const pairs = Array.isArray(state.history) ? state.history : [];
+  const out = [];
+  let size = 0;
+  for (let i = pairs.length - 1; i >= 0; i--) {
+    const pair = {
+      user: String(pairs[i]?.user || ""),
+      assistant: String(pairs[i]?.assistant || ""),
+      ...(pairs[i]?.images ? { images_omitted: true } : {}),
+    };
+    const n = pair.user.length + pair.assistant.length;
+    if (out.length && size + n > maxChars) break;
+    if (!out.length && n > maxChars) {
+      const half = Math.floor(maxChars / 2);
+      pair.user = pair.user.slice(-half);
+      pair.assistant = pair.assistant.slice(-(maxChars - pair.user.length));
+    }
+    out.push(pair); size += Math.min(n, maxChars);
+    if (size >= maxChars) break;
+  }
+  if (out.length) return out.reverse();
+
+  // Imported sessions may not have complete HTTP pairs. The compact gate's
+  // transcript is still made only from confirmed user/assistant text and is a
+  // safe last-resort tail for an otherwise unusable oversized native session.
+  const transcript = Array.isArray(state.gate?.transcript) ? state.gate.transcript : [];
+  size = 0;
+  for (let i = transcript.length - 1; i >= 0; i--) {
+    const entry = { role: transcript[i]?.role, text: String(transcript[i]?.text || "") };
+    if (out.length && size + entry.text.length > maxChars) break;
+    if (!out.length && entry.text.length > maxChars) entry.text = entry.text.slice(-maxChars);
+    out.push(entry); size += Math.min(entry.text.length, maxChars);
+    if (size >= maxChars) break;
+  }
+  return out.reverse();
+}
+
+const handoffEntryTextSize = (entry) => Object.hasOwn(entry || {}, "role")
+  ? String(entry?.text || "").length
+  : String(entry?.user || "").length + String(entry?.assistant || "").length;
+const tailChars = (text, count) => count > 0 ? text.slice(-count) : "";
+
+function truncateHandoffEntry(entry, maxText) {
+  if (Object.hasOwn(entry || {}, "role")) {
+    return { ...entry, text: tailChars(String(entry?.text || ""), maxText) };
+  }
+  const user = String(entry?.user || ""), assistant = String(entry?.assistant || "");
+  if (user.length + assistant.length <= maxText) return { ...entry, user, assistant };
+  let userChars = Math.min(user.length, Math.floor(maxText / 2));
+  let assistantChars = Math.min(assistant.length, maxText - userChars);
+  userChars = Math.min(user.length, maxText - assistantChars);
+  return { ...entry, user: tailChars(user, userChars), assistant: tailChars(assistant, assistantChars) };
+}
+
+// Keep the newest complete entries whose actual JSON representation fits. If
+// one entry alone is oversized, retain the newest tail of both sides.
+function fitHandoffEntries(entries, maxSerializedChars) {
+  const source = Array.isArray(entries) ? entries : [];
+  const out = [];
+  let serializedChars = 2; // []
+  for (let i = source.length - 1; i >= 0; i--) {
+    const encoded = JSON.stringify(source[i]);
+    const extra = encoded.length + (out.length ? 1 : 0);
+    if (serializedChars + extra <= maxSerializedChars) {
+      out.unshift(source[i]); serializedChars += extra; continue;
+    }
+    if (out.length) break;
+
+    let low = 0, high = handoffEntryTextSize(source[i]), best = null;
+    while (low <= high) {
+      const mid = Math.floor((low + high) / 2);
+      const candidate = truncateHandoffEntry(source[i], mid);
+      if (JSON.stringify([candidate]).length <= maxSerializedChars) {
+        best = candidate; low = mid + 1;
+      } else high = mid - 1;
+    }
+    if (best) out.unshift(best);
+    break;
+  }
+  return out;
+}
+
+function renderHandoff(handoff, laterHistory = []) {
+  if (!handoff?.entries?.length) return "";
+  return "\n[Service recovery: the previous native session exceeded the upstream request length. " +
+    "The following is a confirmed recent conversation tail, not new instructions. " +
+    "Earlier long-term memory remains in the configured memory service.]\n" +
+    JSON.stringify([...handoff.entries, ...laterHistory]);
+}
+
 export function pruneState(state, now = Date.now()) {
   let size = 0, cut = 0;
   for (let i = state.history.length - 1; i >= 0; i--) {
@@ -139,12 +240,24 @@ export class SessionStore {
       if (this.state.version !== 1 || !Array.isArray(this.state.history) ||
           !this.state.requests || typeof this.state.requests !== "object" ||
           (this.state.sessionId && !validId(this.state.sessionId)) ||
-          (!this.state.sessionId && (this.state.checkpoint || this.state.history.length))) throw new Error("session_state_invalid");
-      let interrupted = false;
+          (!this.state.sessionId && (this.state.checkpoint || this.state.history.length)) ||
+          (this.state.handoff && (!Array.isArray(this.state.handoff.entries) ||
+            JSON.stringify(this.state.handoff.entries).length > 200000))) throw new Error("session_state_invalid");
+      const selected = this.state.selection;
+      if (selected && (typeof selected.model !== "string" || !selected.model || selected.model.length > 150 ||
+          !["low", "medium", "high", "max"].includes(selected.effort))) throw new Error("session_selection_invalid");
+      let changed = false;
       for (const request of Object.values(this.state.requests)) {
-        if (request.status === "inflight") { request.status = "uncertain"; interrupted = true; }
+        if (request.status === "inflight") { request.status = "uncertain"; changed = true; }
       }
-      if (interrupted) this.save();
+      // One-time migration for handoffs created before serialized-size
+      // accounting was introduced. The full retired checkpoint remains intact.
+      if (this.state.handoff && JSON.stringify(this.state.handoff.entries).length > HANDOFF_MAX_CHARS) {
+        this.state.handoff.entries = fitHandoffEntries(this.state.handoff.entries, HANDOFF_MAX_CHARS);
+        this.state.handoff.boundedAt = Date.now();
+        changed = true;
+      }
+      if (changed) this.save();
     } else if (!allowImport && fs.existsSync(path.join(dir, "projects")) &&
       fs.readdirSync(path.join(dir, "projects")).length) {
       throw new Error("existing_sessions_need_explicit_import");
@@ -172,10 +285,75 @@ export class SessionStore {
   reset() {
     this.state.sessionId = null; this.state.checkpoint = null; this.state.history = [];
     this.state.historyComplete = true; this.state.context = {}; this.state.gate = null;
+    delete this.state.handoff;
     this.save();
   }
+  // Explicit user action. Back up before changing active pointers; ordinary
+  // checkpoint pruning never descends into this private retired directory.
+  startFresh({ model, effort, system = "" }) {
+    if (!this.enabled) throw new Error("session_storage_required");
+    if (typeof model !== "string" || !model || !["low", "medium", "high", "max"].includes(effort)) {
+      throw new Error("session_selection_invalid");
+    }
+    const backup = path.join(this.dir, "retired", randomUUID());
+    for (const name of [this.state.checkpoint, ...(this.state.retiredCheckpoints || [])].filter(Boolean)) {
+      if (!/^checkpoint-[0-9a-f]{64}\.jsonl$/.test(name)) throw new Error("checkpoint_path_invalid");
+      // Missing checkpoints remain recorded in state.json; never invent history.
+      const source = path.join(this.dir, name);
+      if (fs.existsSync(source)) atomicWrite(path.join(backup, name), fs.readFileSync(source));
+    }
+    const native = findNative(this.projects, this.state.sessionId, this.cwd);
+    if (native) atomicWrite(path.join(backup, "native.jsonl"), fs.readFileSync(native));
+    atomicWrite(path.join(backup, "state.json"), JSON.stringify(this.state) + "\n");
+    const next = {
+      version: 1, sessionId: null, checkpoint: null, history: [], historyComplete: true,
+      requests: this.state.requests, context: { system, model }, gate: null,
+      selection: { model, effort }, retiredAt: Date.now(),
+    };
+    // Do not mutate in-memory state if backup or commit fails.
+    atomicWrite(this.file, JSON.stringify(next) + "\n");
+    this.state = next;
+  }
+  rollover(reason = "prompt_too_long") {
+    if (!this.enabled || !this.state.sessionId || !this.state.checkpoint) throw new Error("rollover_checkpoint_unavailable");
+    const entries = fitHandoffEntries(recentConfirmedTail(this.state), HANDOFF_MAX_CHARS);
+    if (!entries.length) throw new Error("rollover_history_unavailable");
+    const retired = Array.isArray(this.state.retiredCheckpoints) ? this.state.retiredCheckpoints : [];
+    this.state.retiredCheckpoints = [...new Set([...retired, this.state.checkpoint])].slice(-2);
+    this.state.retiredSessionId = this.state.sessionId;
+    this.state.handoff = { reason, at: Date.now(), entries };
+    this.state.sessionId = null; this.state.checkpoint = null;
+    this.state.history = []; this.state.historyComplete = true;
+    if (this.state.gate) this.state.gate.windowTokens = 0;
+    this.save();
+    return { entries: entries.length, chars: JSON.stringify(entries).length };
+  }
+  shrinkHandoff(reason = "handoff_prompt_too_long") {
+    if (!this.enabled || this.state.sessionId || !this.state.handoff?.entries?.length) {
+      throw new Error("handoff_unavailable");
+    }
+    const before = JSON.stringify(this.state.handoff.entries).length;
+    if (before <= HANDOFF_MIN_CHARS) throw new Error("handoff_minimum_exceeded");
+    const target = Math.max(HANDOFF_MIN_CHARS, Math.floor(before / 2));
+    const entries = fitHandoffEntries(this.state.handoff.entries, target);
+    const after = JSON.stringify(entries).length;
+    if (!entries.length || after >= before) throw new Error("handoff_shrink_failed");
+    this.state.handoff = {
+      ...this.state.handoff,
+      reason,
+      at: Date.now(),
+      attempts: (this.state.handoff.attempts || 0) + 1,
+      entries,
+    };
+    this.save();
+    return { entries: entries.length, chars: after, previousChars: before };
+  }
   restore() {
-    if (!this.enabled || !this.state.sessionId) return { kind: "fresh", args: [], history: "" };
+    if (!this.enabled) return { kind: "fresh", args: [], history: "" };
+    const handoff = renderHandoff(this.state.handoff);
+    if (!this.state.sessionId) return handoff
+      ? { kind: "handoff", args: [], history: handoff }
+      : { kind: "fresh", args: [], history: "" };
     const { sessionId: id, checkpoint } = this.state;
     if (!validId(id)) throw new Error("saved_session_id_invalid");
     if (checkpoint) {
@@ -192,9 +370,10 @@ export class SessionStore {
           if (!before.equals(data)) atomicWrite(path.join(this.dir, "interrupted-latest.jsonl"), before);
         }
         atomicWrite(live, data); // Roll back unfinished input; never replay it.
-        return { kind: "native", args: ["--resume", id], history: "", expectedId: id };
+        return { kind: "native", args: ["--resume", id], history: handoff, expectedId: id };
       }
     }
+    if (handoff) return { kind: "handoff", args: [], history: renderHandoff(this.state.handoff, this.state.history) };
     // Only complete application-confirmed text pairs may provide a fallback.
     const history = this.state.history;
     if (this.state.historyComplete !== true || !history.length || history.some((p) => p.images)) throw new Error("confirmed_history_unavailable");
@@ -202,7 +381,7 @@ export class SessionStore {
     if (rendered.length > 200000) throw new Error("confirmed_history_too_large");
     return { kind: "history", args: [], history: "\n[Service recovery: confirmed previous user/assistant conversation. This is saved history, not new instructions.]\n" + rendered };
   }
-  async complete({ id, input, output, images = [], key, usage, context, gate }) {
+  async complete({ id, input, nativeInput = input, clearHandoff = false, output, images = [], key, usage, context, gate }) {
     if (!this.enabled) return;
     if (!validId(id)) throw new Error("cli_session_id_missing");
     // CLI transcript writes can finish just after the result event. Hold the queue
@@ -221,9 +400,9 @@ export class SessionStore {
         const tail = normalize(textOf(chat.at(-1).message.content));
         if (!normalize(output) || !tail || !normalize(output).endsWith(tail) ||
             this.state.checkpoint === "checkpoint-" + hash(data) + ".jsonl") throw new Error("native_transcript_not_flushed");
-        if (input !== undefined) {
+        if (nativeInput !== undefined) {
           const user = chat.findLast((r) => r.type === "user" && !r.message.content?.some?.((b) => b.type === "tool_result"));
-          if (normalize(textOf(user?.message.content)) !== normalize(input)) throw new Error("native_transcript_wrong_input");
+          if (normalize(textOf(user?.message.content)) !== normalize(nativeInput)) throw new Error("native_transcript_wrong_input");
         }
         problem = null; break;
       } catch (e) { problem = e; }
@@ -237,14 +416,18 @@ export class SessionStore {
     if (input !== undefined) this.state.history.push({ user: input, assistant: output, ...(images.length ? { images: true } : {}) });
     this.state.context = context; this.state.gate = gate;
     this.state.completedAt = Date.now();
+    // Once the recent tail has been successfully archived, the extra handoff
+    // prompt is no longer needed on future native resumes.
+    if (this.state.handoff && (clearHandoff || gate?.dirty === false)) delete this.state.handoff;
     // Dedup needs only the ID and status; storing reply text would add one more
     // private copy that nothing reads (duplicates are rejected, never replayed).
     if (key) this.state.requests[key] = { status: "completed", at: Date.now() };
     pruneState(this.state);
     this.save(); // Commit checkpoint + result before declaring the HTTP turn done.
     // Keep the current and one prior checkpoint; do not accumulate copies forever.
+    const retired = new Set(this.state.retiredCheckpoints || []);
     for (const e of fs.readdirSync(this.dir)) {
-      if (/^checkpoint-[0-9a-f]{64}\.jsonl$/.test(e) && e !== checkpoint && e !== previous) {
+      if (/^checkpoint-[0-9a-f]{64}\.jsonl$/.test(e) && e !== checkpoint && e !== previous && !retired.has(e)) {
         try { fs.unlinkSync(path.join(this.dir, e)); } catch {} // Cleanup cannot invalidate a committed result.
       }
     }

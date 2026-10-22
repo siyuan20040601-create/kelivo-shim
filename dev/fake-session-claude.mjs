@@ -25,19 +25,38 @@ const rl = readline.createInterface({ input: process.stdin });
 let init = false;
 rl.on("line", (line) => {
   const input = JSON.parse(line).message.content;
-  const text = typeof input === "string" ? input : input.find((b) => b.type === "text")?.text || "";
-  if (process.env.FAKE_INPUTS) fs.appendFileSync(process.env.FAKE_INPUTS, JSON.stringify(text) + "\n");
+  const rawText = typeof input === "string" ? input : input.find((b) => b.type === "text")?.text || "";
+  const recoveryMarker = "\n\n[Current user message]\n";
+  const text = rawText.includes(recoveryMarker) ? rawText.slice(rawText.lastIndexOf(recoveryMarker) + recoveryMarker.length) : rawText;
+  if (process.env.FAKE_INPUTS) fs.appendFileSync(process.env.FAKE_INPUTS, JSON.stringify(rawText) + "\n");
   if (!init) { init = true; emit({ type: "system", subtype: "init", session_id: id }); }
   append(row("user", input));
   if (text === "CRASH") { setTimeout(() => process.exit(2), 15); return; }
   // Impersonated-empty round (the 2026-09-02 proxy failure): success result,
   // zero output, no assistant row and no stream events.
   if (text === "DEAD_NOW") { emit({ type: "result", subtype: "success", session_id: id, usage: { output_tokens: 0 } }); return; }
+  // Agent SDK 的 SDKResultSuccess 可以同时 is_error=true；这是单轮 API 错误，
+  // 不是 native 会话损坏。生产 shim 必须回滚本轮并允许原样重发。
+  if (text === "API_ERROR_NOW") {
+    emit({ type: "result", subtype: "success", is_error: true, api_error_status: 429,
+      result: "mock upstream rate limit", session_id: id, usage: { output_tokens: 0 } });
+    return;
+  }
+  if (text === "PROMPT_TOO_LONG_NOW") {
+    emit({ type: "result", subtype: "success", is_error: true, api_error_status: 400,
+      result: "Prompt is too long", session_id: id, usage: { output_tokens: 0 } });
+    return;
+  }
+  if (+(process.env.FAKE_MAX_INPUT_CHARS || 0) > 0 && rawText.length > +process.env.FAKE_MAX_INPUT_CHARS) {
+    emit({ type: "result", subtype: "success", is_error: true, api_error_status: 400,
+      result: "Prompt is too long", session_id: id, usage: { output_tokens: 0 } });
+    return;
+  }
   const known = history.filter((r) => r.type === "user").map((r) => r.message.content).find((s) => typeof s === "string" && s.startsWith("remember:"));
   const output = text === "recall" ? (known?.slice(9) || "UNKNOWN") : "ack:" + text;
   setTimeout(() => {
     append(row("assistant", [{ type: "text", text: output }]));
-    emit({ type: "stream_event", event: { type: "message_start", message: { usage: { input_tokens: 30 } } } });
+    emit({ type: "stream_event", event: { type: "message_start", message: { model: (args[args.indexOf("--model") + 1] || "claude-opus-4-6").replace(/\[1m\]$/i, ""), usage: { input_tokens: 30 } } } });
     emit({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: output } } });
     emit({ type: "result", subtype: "success", session_id: id, usage: { output_tokens: 4 } });
   }, text.startsWith("SLOW") ? 250 : 10);
