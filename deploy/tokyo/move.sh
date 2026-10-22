@@ -9,6 +9,7 @@
 #   ./move.sh retarget   把数据和变量里的旧 zeabur.app 地址换成新地址
 #   ./move.sh stop-old   把 Zeabur 上的三个服务停下(副本数调成 0)—— 正式切换那一刻才用
 #   ./move.sh start-old  反悔用:把 Zeabur 上的三个服务重新拉起来
+#   以上都可以在末尾点名服务,只处理它们:./move.sh data gege
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -22,6 +23,8 @@ declare -A SVC=(
   [ombre]=service-6a7814e9e4a69d66638d440d
 )
 ORDER=(zhangchen gege ombre)
+# 第二个参数起可以只点名部分服务,例如 ./move.sh env gege(先单独搬哥哥)
+if [ $# -gt 1 ]; then ORDER=("${@:2}"); for n in "${ORDER[@]}"; do [ -n "${SVC[$n]:-}" ] || { echo "!! 不认识的服务名: $n(只认 zhangchen / gege / ombre)"; exit 1; }; done; fi
 
 # shellcheck disable=SC1091
 [ -f .env ] && . ./.env
