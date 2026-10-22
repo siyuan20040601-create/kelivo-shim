@@ -1,0 +1,21 @@
+# 三个对外地址,证书由 Caddy 自动申请续期(Let's Encrypt,失败自动换 ZeroSSL)。
+# HOST 来自 compose 的 .env,形如 43-165-187-221.sslip.io(sslip.io 把名字直接解析成那个 IP,
+# 免买域名)。以后买了自己的域名,只改这里的三行和 .env,其他都不用动。
+
+zc.{$HOST} {
+	reverse_proxy zhangchen:8080 {
+		flush_interval -1   # SSE 流式回复不缓冲
+	}
+}
+
+gg.{$HOST} {
+	reverse_proxy gege:8080 {
+		flush_interval -1
+	}
+}
+
+obm.{$HOST} {
+	reverse_proxy ombre:8000 {
+		flush_interval -1   # MCP streamable-http
+	}
+}

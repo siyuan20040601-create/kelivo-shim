@@ -1,0 +1,95 @@
+# 新家(腾讯云东京轻量,2026-10-22 起):张辰 + 哥哥 + ombre-brain 三个服务一台机器。
+#
+# 目录约定(都在 /opt/annan 下,本文件也复制到那里用):
+#   env/zhangchen.env  env/gege.env  env/ombre.env   ← 从 Zeabur 原样搬来的变量,权限 600,不进仓库
+#   data/zhangchen/persona   data/gege/persona       ← 两条 shim 线的 /persona 卷
+#   data/ombre/buckets                               ← 记忆库
+#   .env                                             ← 只放 HOST=<ip 拼的 sslip.io 后缀>
+#
+# 镜像直接从 GitHub 分支构建(不用 Zeabur 镜像仓库):张辰跟 main,哥哥跟 myle,
+# ombre 跟 Ombre-Brain 的 main。改代码 = push 分支后在服务器上 `docker compose build <服务> && up -d <服务>`。
+
+x-shim-dockerfile: &shim_dockerfile |
+  # 复刻 Zeabur 当年的运行环境:代码在 /src、HOME=/root、PORT=8080,entrypoint 自己备齐其余。
+  FROM node:22-bookworm-slim
+  RUN apt-get update \
+   && apt-get install -y --no-install-recommends ffmpeg ca-certificates git procps \
+   && rm -rf /var/lib/apt/lists/*
+  WORKDIR /src
+  COPY . .
+  RUN npm install --omit=dev --no-audit --no-fund
+  ENV HOME=/root PORT=8080 NODE_ENV=production
+  CMD ["bash", "entrypoint.sh"]
+
+x-shim-common: &shim_common
+  restart: unless-stopped
+  networks: [annan]
+  stop_grace_period: 30s   # 给 shim 时间把正在进行的回合收尾、存档落盘
+  logging:
+    driver: json-file
+    options: { max-size: "20m", max-file: "5" }
+
+services:
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment:
+      HOST: ${HOST:?在 .env 里设 HOST,例如 43-165-187-221.sslip.io}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks: [annan]
+
+  zhangchen:
+    <<: *shim_common
+    build:
+      context: https://github.com/siyuan20040601-create/kelivo-shim.git#main
+      dockerfile_inline: *shim_dockerfile
+    image: annan/zhangchen:latest
+    env_file: ./env/zhangchen.env
+    environment:
+      PORT: "8080"
+      NOTE_APP_URL: https://zc.${HOST}
+    volumes:
+      - ./data/zhangchen/persona:/persona
+
+  gege:
+    <<: *shim_common
+    build:
+      context: https://github.com/siyuan20040601-create/kelivo-shim.git#myle
+      dockerfile_inline: *shim_dockerfile
+    image: annan/gege:latest
+    env_file: ./env/gege.env
+    environment:
+      PORT: "8080"
+      NOTE_APP_URL: https://gg.${HOST}
+    volumes:
+      - ./data/gege/persona:/persona
+
+  ombre:
+    restart: unless-stopped
+    build:
+      context: https://github.com/siyuan20040601-create/ombre-brain.git#main
+    image: annan/ombre:latest
+    env_file: ./env/ombre.env
+    environment:
+      # 最后一跳是同网段的 Caddy;只信任这一个子网,不放开 0.0.0.0/0
+      OMBRE_TRUSTED_PROXY_CIDRS: "127.0.0.0/8,::1/128,172.30.0.0/24"
+    volumes:
+      - ./data/ombre/buckets:/app/buckets
+    networks: [annan]
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "5" }
+
+networks:
+  annan:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+
+volumes:
+  caddy_data:
+  caddy_config:
