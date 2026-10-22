@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # move.sh — 从 Zeabur 旧服务器把三个服务的「变量 + 数据」直接搬到这台新服务器。
-# 在新服务器上、/opt/annan 目录里以 root 运行。旧服务器的 root 密码只在第一次连接时
-# 由安安本人输入,之后 30 分钟内复用同一条连接,不再问。
+# 在新服务器上、/opt/annan 目录里以 root 运行。连旧服务器用 SSH 钥匙(不用密码):
+# Zeabur 不给看密码,只给网页终端;安安在那个终端里把新服务器的公钥装进
+# ubuntu 用户的 authorized_keys,一次即可(./move.sh key 会打印要粘贴的那行)。
 #
 # 用法:
+#   ./move.sh key        生成钥匙,打印要在 Zeabur 网页终端里粘贴的那一行
+#   ./move.sh check      试连旧服务器,看三个服务在不在
 #   ./move.sh env        只搬变量(写进 env/*.env,权限 600;屏幕上只显示变量名,不显示值)
 #   ./move.sh data       只搬数据(/persona ×2 + 记忆库;旧数据先留一份 .prev 备份)
 #   ./move.sh retarget   把数据和变量里的旧 zeabur.app 地址换成新地址
@@ -14,8 +17,9 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 OLD="${OLD:-43.153.195.98}"
+OLD_USER="${OLD_USER:-ubuntu}"   # Zeabur 专用服务器的登录用户是 ubuntu,kubectl 走 sudo
 SOCK=/tmp/annan-old-ssh.sock
-KC="k3s kubectl"
+KC="sudo k3s kubectl"
 # Zeabur 里的服务编号 → 新家里的名字
 declare -A SVC=(
   [zhangchen]=service-6aa93f5d6ff0626520702faa
@@ -31,12 +35,28 @@ if [ $# -gt 1 ]; then ORDER=("${@:2}"); for n in "${ORDER[@]}"; do [ -n "${SVC[$
 HOST="${HOST:-}"
 
 connect() {
-  if ssh -o ControlPath="$SOCK" -O check "root@$OLD" 2>/dev/null; then return; fi
-  echo "== 连接旧服务器 $OLD:请输入 Zeabur 服务器的 root 密码(输入时屏幕不显示) =="
-  ssh -o StrictHostKeyChecking=accept-new -o ControlMaster=yes -o ControlPersist=30m \
-      -o ControlPath="$SOCK" -fN "root@$OLD"
+  if ssh -o ControlPath="$SOCK" -O check "$OLD_USER@$OLD" 2>/dev/null; then return; fi
+  ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ControlMaster=yes -o ControlPersist=30m \
+      -o ControlPath="$SOCK" -fN "$OLD_USER@$OLD" \
+    || { echo "!! 连不上旧服务器:钥匙还没装好?先跑 ./move.sh key 看要粘贴的那行"; exit 1; }
 }
-old() { ssh -o ControlPath="$SOCK" "root@$OLD" "$@"; }
+old() { ssh -o ControlPath="$SOCK" "$OLD_USER@$OLD" "$@"; }
+
+do_key() {
+  [ -f /root/.ssh/id_ed25519 ] || ssh-keygen -q -t ed25519 -N "" -f /root/.ssh/id_ed25519 -C annan-tokyo
+  echo "== 在 Zeabur「打开终端」里粘贴下面这一整行,回车(只装公钥,不涉及任何密码):"
+  echo
+  echo "mkdir -p ~/.ssh && echo '$(cat /root/.ssh/id_ed25519.pub)' >> ~/.ssh/authorized_keys && chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys && echo KEY-INSTALLED"
+  echo
+}
+
+do_check() {
+  connect
+  echo "== 连上旧服务器了。三个服务的运行状态:"
+  for name in "${ORDER[@]}"; do
+    printf "   %-10s " "$name"; pod_of "${SVC[$name]}" 2>&1 | tr '\n' ' '; echo
+  done
+}
 
 # 返回「命名空间 Pod名」;找不到运行中的 Pod 就报错
 pod_of() {
@@ -167,6 +187,8 @@ do_scale() {
 }
 
 case "${1:-}" in
+  key) do_key ;;
+  check) do_check ;;
   env) do_env ;;
   data) do_data ;;
   retarget) do_retarget ;;
