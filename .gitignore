@@ -1,6 +1,7 @@
 node_modules/
 gmail-auth/
 .mcp.json
+*.stickers-runtime.json
 CLAUDE.md
 *.env*
 SHIM_KEY.txt
@@ -13,6 +14,7 @@ profile-instructions.md
 persona/
 # 表情包图库与注册表:私人内容,正本在持久卷上,不进这个公开仓库。
 stickers.json
+stickers.json.sequence*
 stickers/
 # replace 模式的系统提示词正文:私人内容,正本在持久卷 /persona 上,不进这个公开仓库。
 system-prompt.md

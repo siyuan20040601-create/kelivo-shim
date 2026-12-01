@@ -64,3 +64,11 @@ test("不传 has 时默认全部命中(注册表由调用方把关)", () => {
   assert.deepEqual(splitStickerSegments("[贴纸:随便什么]"),
     [{ type: "sticker", content: "随便什么" }]);
 });
+
+test("stable ID/English markers are accepted without swallowing unknown or incomplete markers", () => {
+  const has = n => n === "s-123456789abc";
+  assert.deepEqual(splitStickerSegments("先抱一下[sticker:s-123456789abc]", has), [
+    { type: "text", content: "先抱一下" }, { type: "sticker", content: "s-123456789abc" },
+  ]);
+  assert.deepEqual(splitStickerSegments("[sticker:s-000000000000]", has), [{ type: "text", content: "[sticker:s-000000000000]" }]);
+});

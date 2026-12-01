@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>表情包</title>
+  <link rel="stylesheet" href="/sticker-app/app.css">
+  <script src="https://telegram.org/js/telegram-web-app.js" defer></script>
+  <script src="/sticker-app/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header><div><h1>表情包</h1><p id="count">我们的共用小抽屉</p></div><button id="edit" class="quiet" type="button">编辑</button><button id="close" class="close" type="button" aria-label="关闭">×</button></header>
+    <label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="搜名字、描述或编号" maxlength="64" aria-label="搜索表情包"></label>
+    <p id="status" class="status" role="status">正在打开小抽屉…</p>
+    <section id="grid" class="grid" aria-label="共用表情包"></section>
+    <button id="more" class="quiet more" type="button" hidden>加载更多</button>
+    <p class="foot">你发来的是图片，我们都能用这里的表情。</p>
+  </main>
+  <input id="file" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+  <dialog id="form"><form id="editor">
+    <div class="dialog-head"><h2 id="form-title">添加表情包</h2><button id="cancel" type="button" class="close" aria-label="取消">×</button></div>
+    <img id="preview" class="preview" alt="所选表情包预览">
+    <label>名字<input id="name" maxlength="32" required placeholder="例如：哆啦A梦星星眼"></label>
+    <label>描述<textarea id="description" maxlength="160" rows="2" placeholder="例如：满眼期待，开心又崇拜"></textarea></label>
+    <label class="toggle"><input id="ai-enabled" type="checkbox" checked>允许 AI 自主使用</label>
+    <p id="form-error" role="alert"></p>
+    <div class="form-actions"><button id="delete" type="button" class="danger" hidden>删除</button><button id="save" type="submit" class="primary">保存</button></div>
+  </form></dialog>
+  <dialog id="choice"><div class="dialog-head"><h2 id="choice-name">发送表情</h2><button id="choice-cancel" class="close" type="button" aria-label="取消">×</button></div><img id="choice-preview" class="preview" alt="要发送的表情包"><p id="choice-description"></p><p id="choice-error" role="alert"></p><button id="send" type="button" class="primary wide">发送</button></dialog>
+</body>
+</html>

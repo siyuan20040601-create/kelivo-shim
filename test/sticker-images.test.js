@@ -1,0 +1,52 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { StickerLibrary } from "../sticker-library.js";
+import { StaticStickerImages, inspectStaticImage, decodeImageData } from "../sticker-images.js";
+import { PNG, PNG_SECOND, JPEG, upload } from "../dev/sticker-fixtures.mjs";
+
+test("static upload preserves pixels, descriptions and short numbers through edits/restart/deletion", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sticker-images-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "stickers.json"), library = new StickerLibrary({ file });
+  const images = new StaticStickerImages({ directory: path.join(dir, "images"), library });
+  const one = images.add(upload());
+  assert.equal(library.public(one).number, "001");
+  assert.deepEqual(images.read(one).raw, PNG);
+  assert.deepEqual(images.read(one, { photo: true }).raw, JPEG);
+  assert.equal(library.find("001").id, one.id);
+  assert.equal(library.search("崇拜").items[0].id, one.id);
+  library.edit(one.id, { name: "哆啦星星眼", description: "开心又期待", ai_enabled: false });
+  const reloaded = new StickerLibrary({ file });
+  assert.equal(reloaded.find("001").name, "哆啦星星眼");
+  assert.equal(reloaded.find("001", { aiOnly: true }), null);
+  assert.throws(() => reloaded.edit(one.id, { name: "新名字", description: "长".repeat(161) }));
+  assert.equal(reloaded.find("001").name, "哆啦星星眼", "validation is atomic");
+  assert.throws(() => images.add(upload("同一张图")), /已收藏/);
+  const two = images.add(upload("第二张", { image: "data:image/png;base64," + PNG_SECOND.toString("base64"), ai_enabled: false }));
+  assert.equal(library.public(two).number, "002"); assert.equal(two.ai_enabled, false);
+  library.remove(two.id); images.remove(two);
+  assert.deepEqual(images.read(one, { photo: true }).raw, JPEG, "shared preview file remains referenced");
+  library.remove(one.id); images.remove(one);
+  assert.deepEqual(fs.readdirSync(images.directory), []);
+  const third = images.add(upload("重新收藏"));
+  assert.equal(library.public(third).number, "003", "removed short numbers are never reused");
+});
+
+test("image parser rejects animation, malformed payloads, spoofed MIME, oversized dimensions and unsafe paths", t => {
+  assert.equal(inspectStaticImage(PNG).mediaType, "image/png");
+  assert.equal(inspectStaticImage(JPEG).width, 512);
+  const chunk = Buffer.alloc(20); chunk.writeUInt32BE(8); chunk.write("acTL", 4);
+  const animated = Buffer.concat([PNG.subarray(0, 33), chunk, PNG.subarray(33)]);
+  assert.throws(() => inspectStaticImage(animated), /静态/);
+  const webp = Buffer.alloc(30); webp.write("RIFF", 0); webp.writeUInt32LE(22, 4); webp.write("WEBPVP8X", 8); webp[20] = 2;
+  assert.throws(() => inspectStaticImage(webp), /静态/);
+  const big = Buffer.from(PNG); big.writeUInt32BE(513, 16);
+  assert.throws(() => inspectStaticImage(big), /512/);
+  for (const data of [Buffer.from("<svg onload=alert(1)>"), PNG.subarray(0, 30), Buffer.alloc(600000)]) assert.throws(() => inspectStaticImage(data));
+  assert.throws(() => decodeImageData("data:image/jpeg;base64," + PNG.toString("base64")), /类型/);
+  const images = new StaticStickerImages({ directory: "/unused", library: {} });
+  assert.throws(() => images.file("../../private.png"));
+});
