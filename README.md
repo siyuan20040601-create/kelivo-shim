@@ -34,6 +34,8 @@
 
 环境变量清单见机教版 §3.6。
 
+Telegram 共用表情包库的收藏、搜索、改名与 AI「看／发」工具见 [Telegram 表情包说明](docs/telegram-stickers.md)。
+
 ## ⚠️ 红线
 
 官方允许订阅额度跑 `claude -p`,但**禁止把你的订阅提供给别人用**。

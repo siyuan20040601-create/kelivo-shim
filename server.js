@@ -16,7 +16,12 @@ import path from "path";
 import { spawn, execFileSync } from "child_process";
 import { randomUUID } from "crypto";
 import { splitVoiceSegments, ttsOgg, sttText, simpleEarLine } from "./voice.js";
-import { splitStickerSegments, loadStickers, saveStickers } from "./stickers.js";
+import { splitStickerSegments } from "./stickers.js";
+import { StickerLibrary } from "./sticker-library.js";
+import { mountStickerMcp, stickerMcpConfig, createTurnStickerSender } from "./sticker-mcp.js";
+import { createStickerTelegram } from "./sticker-telegram.js";
+import { StaticStickerImages, inspectStaticImage } from "./sticker-images.js";
+import { mountStickerApp, stickerAppUrl } from "./sticker-app.js";
 import { splitReactionSegments, canonicalReaction } from "./reactions.js";
 import { prefixFromMessageStart, windowPct, windowLimitForModel, DEFAULT_WINDOW_LIMIT, resolveContextModel, upstreamModelName } from "./window.js";
 import { tgEsc, chunkForHtml } from "./tg-chunk.js";
@@ -87,6 +92,7 @@ const effortFor = (model) => {
 };
 const CLAUDE_BIN = process.env.CLAUDE_BIN || "claude";
 const MCP_CONFIG = process.env.MCP_CONFIG || ".mcp.json";
+const STICKER_TOOLS_ON = !!(process.env.TG_BOT_TOKEN && SHIM_KEY) && process.env.STICKER_TOOLS !== "0";
 const FORWARD_THINKING = process.env.FORWARD_THINKING !== "0";
 const AI_NAME = process.env.AI_NAME || "TA"; // 你的 AI 的名字(Bark 推送标题、模型显示名)
 const USER_NAME = process.env.USER_NAME || "她"; // 原文回放里怎么称呼用户(公开仓库不写具体名字)
@@ -136,8 +142,10 @@ const STATUS_FILE = process.env.STATUS_FILE || DEFAULT_STATUS_FILE;
 const ALLOWED0 = process.env.ALLOWED_TOOLS ||
   ["WebSearch", "WebFetch", "mcp__ombre", "mcp__fish", "mcp__gmail"].join(",");
 // look 启用时自动放进 allowedTools:别让「加了工具却在权限层被拦」成为一个坑。
-const ALLOWED = STATUS_ON && !ALLOWED0.split(",").some((t) => t.trim() === "mcp__look")
+const ALLOWED_LOOK = STATUS_ON && !ALLOWED0.split(",").some((t) => t.trim() === "mcp__look")
   ? ALLOWED0 + ",mcp__look" : ALLOWED0;
+const ALLOWED = STICKER_TOOLS_ON && !ALLOWED_LOOK.split(",").some(t => t.trim() === "mcp__stickers")
+  ? ALLOWED_LOOK + ",mcp__stickers" : ALLOWED_LOOK;
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 const sessionReason = (e) => e.code ? "session_io_" + e.code
@@ -566,7 +574,7 @@ function spawnClaude(kelivoSystem, model) {
     "--effort", effortFor(spawnedModel),
     "--thinking-display", "summarized",
     ...prompt.args,
-    "--mcp-config", MCP_CONFIG,
+    "--mcp-config", stickerRuntimeMcpConfig(),
     "--strict-mcp-config",
     "--permission-mode", "dontAsk",
     "--allowedTools", ALLOWED,
@@ -690,6 +698,9 @@ function handleEvent(ev) {
     }
     if (e.type === "content_block_start") {
       const cb = e.content_block || {};
+      if (cb.type === "tool_use" && typeof cb.name === "string" && cb.name.startsWith("mcp__stickers__")) {
+        turn.sse?.thinking("\n〔🖼 表情包〕\n");
+      }
       if (cb.type === "tool_use" && typeof cb.name === "string" && cb.name.startsWith("mcp__ombre__")) {
         const short = cb.name.replace("mcp__ombre__", "");
         // 安全阀:记下归档类工具的调用 id,等它的返回确认成功(与 OB_TRACE 无关)。
@@ -785,7 +796,7 @@ function handleEvent(ev) {
     // assistant 落盘,硬走 sessions.complete 只会等满重试然后把全服锁死 ——
     // 9-02 那种伪装空响应会变成停机事故。空转改走温和复位:清场、存档点不动
     // (这一轮视同没发生,恢复时自动回滚)、去重 key 删掉让她能原样重发。
-    if (sessionDir && !turn.fullText.trim() && !(ev.usage && ev.usage.output_tokens > 0)) {
+    if (sessionDir && !turn.fullText.trim() && !turn.stickerDelivered && !(ev.usage && ev.usage.output_tokens > 0)) {
       pushReceipt(turn, "empty-result"); // zero-token 的"成功"不算 completed(交接邮件 §5)
       return haltRound("cli_empty_round");
     }
@@ -852,7 +863,7 @@ function handleEvent(ev) {
       if (doKill) sessions.reset(); // Explicit, successfully archived window switch only.
       if (sessionDir) recovery.phase = doKill || !proc ? "pending" : "ready";
       finished.done = true;
-      finished.sse?.finish(usage, outText, { wantsCheck });
+      finished.sse?.finish(usage, outText, { wantsCheck, stickerDelivered: !!finished.stickerDelivered });
       turn = null; busy = false;
       if (doKill) { log("[window] archived ok, restarting proc"); const old = proc; proc = null; old?.kill(); }
       pump();
@@ -1345,6 +1356,7 @@ app.post("/voice/reset", (req, res) => {
 // Telegram bot 天生可主动开口,这是 Kelivo(纯请求-响应)做不到的。
 // TG_BOT_TOKEN 启用;TG_CHAT_ID 可预设,不设则第一个私聊自动锁定(之后只认这一个人)。
 const TG_TOKEN = process.env.TG_BOT_TOKEN || "";
+const TG_BOT_ID = Number(TG_TOKEN.split(":")[0]) || 0;
 const TG_SEND_TIMEOUT = +(process.env.TG_SEND_TIMEOUT || 20000);   // 单次发送超时
 const TG_POLL_TIMEOUT = +(process.env.TG_POLL_TIMEOUT || 30);      // long-poll 挂多少秒(越长越容易被中间设备掐)
 // 重试都用完还是没发出去的正文进这里,后台每 20 秒补投一次,最多补 10 分钟。
@@ -1358,8 +1370,12 @@ let tgOffset = 0;
 
 // 一次裸调用。网络层抛错原样往上抛,由 sendWithRetry 归一成 { thrown:true }。
 async function tgApiOnce(method, payload) {
+  // Bot API structured parameters must be JSON-serialized strings; an object
+  // can otherwise be silently ignored (for example menu_button).
+  const encoded = Object.fromEntries(Object.entries(payload).map(([key, value]) =>
+    [key, value !== null && typeof value === "object" ? JSON.stringify(value) : value]));
   const r = await fetch(`https://api.telegram.org/bot${TG_TOKEN}/${method}`, {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(encoded),
     signal: AbortSignal.timeout(TG_SEND_TIMEOUT),
   });
   return r.json();
@@ -1505,35 +1521,97 @@ async function tgSendDocument(buf, filename, caption) {
 // sendSticker 才是聊天里小小一块的正经贴纸尺寸。
 const STICKER_FILE = process.env.STICKER_REGISTRY || "/persona/stickers.json";
 const STICKER_DIR = process.env.STICKER_DIR || "/persona/stickers";
-let stickers = loadStickers(STICKER_FILE, log);
-const stickerNames = () => Object.keys(stickers);
-const hasSticker = (n) => !!stickers[n];
+const stickerLibrary = new StickerLibrary({ file: STICKER_FILE, log });
+const stickerImages = new StaticStickerImages({ directory: path.join(STICKER_DIR, "static"), library: stickerLibrary });
+let STICKER_APP_URL = "";
+try {
+  const raw = process.env.STICKER_APP_URL || (process.env.NOTE_APP_URL ? new URL("/sticker-app", process.env.NOTE_APP_URL).href : "");
+  STICKER_APP_URL = stickerAppUrl(raw);
+} catch { log("[sticker-app] invalid public URL; menu disabled"); }
+const stickerNames = () => stickerLibrary.error ? [] : stickerLibrary.records().map(e => e.name);
+const hasSticker = (n) => !stickerLibrary.error && !!stickerLibrary.find(n, { aiOnly: true });
+let runtimeMcpConfig = null;
+function stickerRuntimeMcpConfig() {
+  if (!STICKER_TOOLS_ON) return MCP_CONFIG;
+  if (runtimeMcpConfig) return runtimeMcpConfig;
+  try { return runtimeMcpConfig = stickerMcpConfig(MCP_CONFIG, { port: PORT, token: SHIM_KEY }); }
+  catch (e) {
+    // Preserve existing memory/mail tools if the optional runtime copy can't be
+    // generated. No credentials or configuration contents are logged.
+    log("[sticker] MCP config unavailable", e.code || "invalid_config");
+    return MCP_CONFIG;
+  }
+}
 
 // 有 file_id 就直接发(秒发);没有就从卷上传一次 webp,把返回的 file_id 回写注册表——
 // 之后重启/重部署都不必重传。上传失败不抛给聊天,只是这张没发出去。
-async function tgSendSticker(name) {
-  const e = stickers[name];
+async function tgSendSticker(identifier, { aiOnly = true } = {}) {
+  if (!tgChatId || stickerLibrary.error) return false;
+  const e = stickerLibrary.find(identifier, { aiOnly });
   if (!e) return false;
   if (e.file_id) {
     const j = await tgApi("sendSticker", { chat_id: tgChatId, sticker: e.file_id });
     if (j.ok) return true;
-    log("[sticker-err]", name, JSON.stringify(j).slice(0, 160));
+    log("[sticker-err]", e.id, j.error_code || "send_failed");
     if (!e.file) return false;
     delete e.file_id;                        // file_id 失效(换了 bot 等):退回重传一次
   }
-  if (!e.file) return false;
-  const p = path.join(STICKER_DIR, e.file);
+  let upload, filename;
+  if (e.kind === "image") {
+    upload = stickerImages.read(e); filename = e.image_file;
+  } else {
+    if (!e.file) return false;
+    const p = path.resolve(STICKER_DIR, e.file);
+    if (!p.startsWith(path.resolve(STICKER_DIR) + path.sep)) return false;
+    const raw = fs.readFileSync(p);
+    upload = { raw, mediaType: "image/webp" }; filename = e.file;
+  }
   const fd = new FormData();
   fd.append("chat_id", String(tgChatId));
-  fd.append("sticker", new Blob([fs.readFileSync(p)], { type: "image/webp" }), e.file);
+  fd.append("sticker", new Blob([upload.raw], { type: upload.mediaType }), filename);
   const r = await fetch(`https://api.telegram.org/bot${TG_TOKEN}/sendSticker`,
     { method: "POST", body: fd, signal: AbortSignal.timeout(60000) });
   const j = await r.json();
   if (!j.ok) throw new Error(`sendSticker: ${JSON.stringify(j).slice(0, 200)}`);
   const fid = j.result?.sticker?.file_id;
-  if (fid) { e.file_id = fid; saveStickers(STICKER_FILE, stickers, log); }
+  if (fid) {
+    try { stickerLibrary.update(e.id, { file_id: fid }); }
+    catch (e) { log("[sticker] sent, cache write failed", e.code || "write_failed"); }
+  }
   return true;
 }
+
+const stickerTelegram = createStickerTelegram({ library: stickerLibrary, api: tgApi,
+  sendText: tgSend, sendSticker: tgSendSticker, getChatId: () => tgChatId, appUrl: STICKER_APP_URL });
+if (STICKER_TOOLS_ON) mountStickerMcp(app, { library: stickerLibrary, token: SHIM_KEY, log,
+  send: createTurnStickerSender({ getTurn: () => turn, send: tgSendSticker }) });
+
+async function sharedStickerImage(item) {
+  if (item.kind === "image") return stickerImages.read(item);
+  if (item.file) {
+    const p = path.resolve(STICKER_DIR, item.file);
+    if (p.startsWith(path.resolve(STICKER_DIR) + path.sep) && fs.existsSync(p)) {
+      const raw = fs.readFileSync(p); return { raw, ...inspectStaticImage(raw) };
+    }
+  }
+  const { image } = await tgFetchSticker({ sticker: item });
+  return image ? { raw: Buffer.from(image.source.data, "base64"), mediaType: image.source.media_type } : null;
+}
+
+if (TG_TOKEN) mountStickerApp(app, { library: stickerLibrary, images: stickerImages,
+  botToken: TG_TOKEN, getChatId: () => tgChatId, api: tgApi, getImage: sharedStickerImage, publicUrl: STICKER_APP_URL, log,
+  onSelected: (_item, image, receipt) => dispatchTgTurn("(她发来一张表情包)", [image], {
+    key: requestKey({}, "telegram-sticker-app:" + receipt),
+  }),
+});
+
+async function registerStickerMenu() {
+  if (!STICKER_APP_URL || !TG_TOKEN || !tgChatId) return;
+  const result = await tgApi("setChatMenuButton", { chat_id: tgChatId,
+    menu_button: { type: "web_app", text: "表情包", web_app: { url: STICKER_APP_URL } } });
+  if (!result.ok) log("[sticker-app] menu not registered", result.error_code || "send_failed");
+}
+registerStickerMenu().catch(e => log("[sticker-app] menu unavailable", e.code || "network_error"));
 
 // 一轮回复的统一出口:切语音/贴纸/回应/文字段,按出现顺序发。
 // 贴纸和回应只在文字段里找——语音段的内容整段送 TTS,不该被解析。
@@ -1697,74 +1775,41 @@ function voiceLine(j) {
     : `(她发来一条语音,但没听清内容${tone})`;
 }
 
-// ---- 收集模式:转发一个贴纸给 bot,下一句说「入库:名字」就记下来 ----------------
-// Telegram 贴纸包里的贴纸导不出文件,但它的 file_id 可以直接复用——所以这条路
-// 一张图都不用存,记个号就行,立即可用,不必重启也不必重部署。
-// 「入库」这类管理动作**不进他的窗口**:她整理图库时他不该看见一堆莫名其妙的对话。
-let pendingSticker = null;   // { file_id, emoji, at }
-const INTAKE_RE = /^(?:入库|收录|存)\s*[:：]?\s*(.{1,32})$/;
-
-async function stickerIntake(m, text) {
-  if (m.sticker?.file_id && !m.sticker.is_animated && !m.sticker.is_video) {
-    pendingSticker = { file_id: m.sticker.file_id, emoji: m.sticker.emoji || "", at: Date.now() };
-  }
-  if (!text) return false;
-  if (/^贴纸清单$/.test(text)) {
-    const n = stickerNames();
-    await tgSend(n.length ? `图库里现在有 ${n.length} 张:\n${n.join("、")}` : "图库还是空的。");
-    return true;
-  }
-  const del = /^(?:删除贴纸|删贴纸)\s*[:：]?\s*(.{1,32})$/.exec(text);
-  if (del) {
-    const name = del[1].trim();
-    if (!stickers[name]) { await tgSend(`图库里没有「${name}」。`); return true; }
-    delete stickers[name];
-    saveStickers(STICKER_FILE, stickers, log);
-    await tgSend(`已删掉「${name}」。`);
-    return true;
-  }
-  const mm = INTAKE_RE.exec(text);
-  if (!mm) return false;
-  const name = mm[1].trim();
-  if (!pendingSticker || Date.now() - pendingSticker.at > 10 * 60e3) {
-    await tgSend("要先发一个贴纸过来,再说「入库:名字」。");
-    return true;
-  }
-  stickers[name] = { file_id: pendingSticker.file_id, emoji: pendingSticker.emoji,
-    added: new Date().toISOString().slice(0, 10) };
-  const ok = saveStickers(STICKER_FILE, stickers, log);
-  pendingSticker = null;
-  await tgSend(ok ? `✅ 已入库:「${name}」(共 ${stickerNames().length} 张)`
-                  : `⚠️ 「${name}」记下了,但没写进文件,重启会丢`);
-  return true;
-}
-
 // GET /stickers?key=<SHIM_KEY> —— 看图库里有哪些名字(排查用;注册表本身在卷上)
 app.get("/stickers", (req, res) => {
   if (!voiceAuth(req, res)) return;
-  res.json({ ok: true, count: stickerNames().length, names: stickerNames(), file: STICKER_FILE });
+  if (stickerLibrary.error) return res.status(503).json({ ok: false, error: stickerLibrary.error });
+  res.json({ ok: true, count: stickerNames().length, names: stickerNames(),
+    items: stickerLibrary.records().map(e => stickerLibrary.public(e)), file: STICKER_FILE });
 });
 // POST /stickers/reload?key=... —— 手工改过卷上的注册表后热加载,不必重启
 app.post("/stickers/reload", (req, res) => {
   if (!voiceAuth(req, res)) return;
-  stickers = loadStickers(STICKER_FILE, log);
+  if (!stickerLibrary.reload()) return res.status(503).json({ ok: false, error: stickerLibrary.error });
   res.json({ ok: true, count: stickerNames().length, names: stickerNames() });
 });
 
 async function handleTgMessage(m) {
   if (!m.chat || m.chat.type !== "private") return;
-  if (!tgChatId) { tgChatId = m.chat.id; log("[tg] chat locked:", tgChatId); }
+  if (!tgChatId) {
+    tgChatId = m.chat.id; log("[tg] chat locked:", tgChatId);
+    registerStickerMenu().catch(() => {});
+  }
   else if (m.chat.id !== tgChatId) return; // 单用户:只认锁定的那个人
+  // Mini App selections enter once through the signed API with original pixels.
+  // Ignore the resulting own-inline-bot update if Telegram also delivers it.
+  if (STICKER_APP_URL && TG_BOT_ID && m.via_bot?.id === TG_BOT_ID && (m.photo?.length || m.sticker)) return;
   let text = (m.text || m.caption || "").trim();
   if (await handleNoteReply(m)) return;       // 纸条回信:存档后进原队列唤醒他,不当普通消息重复处理
-  if (await stickerIntake(m, text)) return;   // 收集模式:给刚发的贴纸起个名,不进他的窗口
+  if (await stickerTelegram.manage(m, text)) return; // 管理动作不进他的窗口
   if (await handsControl(text)) return;       // 急停 / 看活儿:不进他的窗口,也不排 busy 队列
   const images = [];
   if (m.photo && m.photo.length) { const img = await tgFetchPhoto(m); if (img) images.push(img); }
   if (m.sticker) {
     const { image, emoji } = await tgFetchSticker(m);
     if (image) images.push(image);
-    const note = `(她发来一个贴纸/表情包${emoji ? " " + emoji : ""}${image ? "——就是上面这张图" : ",但图没取到,只有这个表情符号"})`;
+    const known = !stickerLibrary.error && stickerLibrary.byFile(m.sticker);
+    const note = `(她发来一个贴纸/表情包${known ? `「${known.name}」，编号 ${known.id}` : ""}${emoji ? " " + emoji : ""}${image ? "——就是上面这张图" : ",图像未取到"})`;
     text = text ? `${text}\n${note}` : note;
   }
   if (m.voice || m.audio) {
@@ -1814,6 +1859,11 @@ async function handleTgMessage(m) {
     text = text ? `${text}\n${note}` : note;
   }
   if (!text && !images.length) return;
+  return dispatchTgTurn(text, images, { messageId: m.message_id,
+    key: requestKey({}, `telegram:${tgChatId}:${m.message_id}`) });
+}
+
+function dispatchTgTurn(text, images, { messageId = 0, key } = {}) {
   // 生成回复期间维持「正在输入…」
   const typing = setInterval(() => tgApi("sendChatAction", { chat_id: tgChatId, action: "typing" }).catch(() => {}), 4500);
   tgApi("sendChatAction", { chat_id: tgChatId, action: "typing" }).catch(() => {});
@@ -1828,11 +1878,11 @@ async function handleTgMessage(m) {
         // 两步各自兜底:思考链出任何问题都不许连累正文。正文是他对她说的话,优先保住。
         if (think.trim()) await tgSendThinking(think.trim()).catch((e) => log("[tg-think-err]", e.message));
         // 空回复兜底发个「…」,免得她那边一片安静;但「只写了个 [查岗]」是他故意不说话,不顶。
-        await tgSendReply(t || (meta?.wantsCheck ? "" : "…"), { replyTo: m.message_id }).catch((e) => log("[tg-err]", e.message));
+        await tgSendReply(t || (meta?.wantsCheck || meta?.stickerDelivered ? "" : "…"), { replyTo: messageId }).catch((e) => log("[tg-err]", e.message));
       })().catch((e) => log("[tg-err]", e.message));
     },
   };
-  submitTurn(text, images, sink, { src: "telegram", key: requestKey({}, `telegram:${tgChatId}:${m.message_id}`) });
+  submitTurn(text, images, sink, { src: "telegram", key });
 }
 async function tgPoll() {
   log("[tg] long-poll started");
@@ -1844,7 +1894,9 @@ async function tgPoll() {
       const j = await r.json();
       if (j.ok) for (const u of j.result) {
         tgOffset = u.update_id + 1;
-        if (u.callback_query) await handleNoteCallback(u.callback_query);
+        if (u.callback_query) {
+          if (!await stickerTelegram.callback(u.callback_query)) await handleNoteCallback(u.callback_query);
+        }
         else if (u.message) await handleTgMessage(u.message);
       }
     } catch (e) {

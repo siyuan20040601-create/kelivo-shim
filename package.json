@@ -5,6 +5,7 @@
   "type": "module",
   "main": "server.js",
   "scripts": {
+    "dev": "node dev/sticker-preview.mjs",
     "start": "bash entrypoint.sh",
     "test": "node --test"
   },
