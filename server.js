@@ -1370,8 +1370,12 @@ let tgOffset = 0;
 
 // 一次裸调用。网络层抛错原样往上抛,由 sendWithRetry 归一成 { thrown:true }。
 async function tgApiOnce(method, payload) {
+  // Bot API structured parameters must be JSON-serialized strings; an object
+  // can otherwise be silently ignored (for example menu_button).
+  const encoded = Object.fromEntries(Object.entries(payload).map(([key, value]) =>
+    [key, value !== null && typeof value === "object" ? JSON.stringify(value) : value]));
   const r = await fetch(`https://api.telegram.org/bot${TG_TOKEN}/${method}`, {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(encoded),
     signal: AbortSignal.timeout(TG_SEND_TIMEOUT),
   });
   return r.json();

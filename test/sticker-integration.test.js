@@ -32,6 +32,9 @@ test("real server registers its two tools, sends native stickers once, reloads o
       }
       const payload = typeof opts.body === 'string' ? JSON.parse(opts.body) : {};
       fs.appendFileSync(process.env.TEST_TG_CALLS, JSON.stringify({ method, payload }) + '\\n');
+      if (Object.values(payload).some(value => value !== null && typeof value === 'object')) {
+        return Response.json({ ok: false, error_code: 400, description: 'Structured parameters must be JSON strings' });
+      }
       return Response.json({ ok: true, result: { message_id: 99, sticker: { file_id: 'test-hug' } } });
     };
   `);
@@ -126,5 +129,10 @@ test("real server registers its two tools, sends native stickers once, reloads o
   assert.deepEqual(Buffer.from(received.find(b => b.type === "image").source.data, "base64"), PNG);
   const after = fs.readFileSync(calls, "utf8").trim().split("\n").map(JSON.parse);
   assert.equal(after.filter(x => x.method === "answerWebAppQuery").length, 1);
-  assert.ok(after.some(x => x.method === "setChatMenuButton" && x.payload.menu_button.text === "表情包"));
+  const menu = after.find(x => x.method === "setChatMenuButton").payload.menu_button;
+  assert.equal(typeof menu, "string");
+  assert.equal(JSON.parse(menu).text, "表情包");
+  const result = after.find(x => x.method === "answerWebAppQuery").payload.result;
+  assert.equal(typeof result, "string");
+  assert.equal(JSON.parse(result).type, "photo");
 });
