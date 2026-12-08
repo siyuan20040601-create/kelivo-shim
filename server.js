@@ -54,6 +54,7 @@ import { guardSpeech } from "./speech-guard.js";
 import { ThresholdState, DEFAULT_THRESHOLD_FILE } from "./window-threshold-state.js";
 import { mountWindowAdmin } from "./window-admin.js";
 import { mountSessionAdmin } from "./session-admin.js";
+import { CedarGameWatcher, gamePrompt } from "./cedar-game-watch.js";
 
 // ⚠️ 必须在任何网络请求之前执行(2026-08-19 事故)
 // 这台容器**没有 IPv6 出口**(直连 telegram 的 v6 地址返回 ENETUNREACH),而解析结果里
@@ -822,7 +823,7 @@ function handleEvent(ev) {
     // 例外:自主时间回【沉默】的空轮不算,否则压缩后一条【沉默】就能把闸门重新拉起来。
     if (!archivedOk) {
       const said = outText.trim();
-      const silentWake = (turn.kind === "wake" || turn.kind === "lookup") && isSilentReply(said);
+      const silentWake = (turn.kind === "wake" || turn.kind === "lookup" || turn.kind === "game") && isSilentReply(said);
       if (said) recordTranscript("assistant", said);
       if (!silentWake) dirty = true;
     }
@@ -1789,6 +1790,8 @@ app.post("/stickers/reload", (req, res) => {
   res.json({ ok: true, count: stickerNames().length, names: stickerNames() });
 });
 
+let cedarGameWatch = null;
+
 async function handleTgMessage(m) {
   if (!m.chat || m.chat.type !== "private") return;
   if (!tgChatId) {
@@ -1802,6 +1805,8 @@ async function handleTgMessage(m) {
   let text = (m.text || m.caption || "").trim();
   if (await handleNoteReply(m)) return;       // 纸条回信:存档后进原队列唤醒他,不当普通消息重复处理
   if (await stickerTelegram.manage(m, text)) return; // 管理动作不进他的窗口
+  const gameControlReply = cedarGameWatch?.control(text) ?? null;
+  if (gameControlReply !== null) { lastUserAt = Date.now(); await tgSend(gameControlReply); return; }
   if (await handsControl(text)) return;       // 急停 / 看活儿:不进他的窗口,也不排 busy 队列
   const images = [];
   if (m.photo && m.photo.length) { const img = await tgFetchPhoto(m); if (img) images.push(img); }
@@ -2356,6 +2361,10 @@ function handleMessages(req, res) {
   // 一个安全阀只有一半入口有,等于没有。
   pendingUserInputs++;
   (async () => {
+    const gameControlReply = images.length ? null : cedarGameWatch?.control(text) ?? null;
+    if (gameControlReply !== null) {
+      lastUserAt = Date.now(); sse.text(gameControlReply); sse.finish(undefined, gameControlReply); return;
+    }
     const ctl = images.length ? null : await handsControlText(text);
     if (ctl === null) return submitTurn(text, images, sse, { system, model, src: "kelivo", key, requestedModel: body.model || null });
     log("[hands] Kelivo 侧控制指令");
@@ -2370,6 +2379,41 @@ function handleMessages(req, res) {
 // Kelivo 的 Claude 类型 Base URL 填 /v1 会拼成 /v1/messages;填根则是 /messages。两个都接。
 app.post("/v1/messages", handleMessages);
 app.post("/messages", handleMessages);
+
+// CEDAR_GAME_WATCH_WIRING_V1
+function canCedarGameWake() {
+  return !!(TG_TOKEN && tgChatId) && internalReady() && !controlIsBusy();
+}
+function queueCedarGameTurn(event) {
+  if (!canCedarGameWake()) return Promise.resolve(false);
+  return new Promise(resolve => {
+    let settled = false;
+    const done = ok => { if (!settled) { settled = true; resolve(ok); } };
+    const sink = {
+      text() {}, thinking() {},
+      error() { done(false); },
+      finish(_usage, fullText) {
+        const text = (fullText || "").replace(/‖/g, "\n").trim();
+        if (text && !isSilentReply(text)) {
+          lastSpokeAt = Date.now();
+          tgSendReply(text).catch(() => log("[cedar-game] reply_delivery_failed"));
+        }
+        done(true);
+      },
+    };
+    enqueue({ kind: "game", text: gamePrompt(event), images: [], system: spawnedSystem,
+      model: spawnedModel, newWindow: false, sse: sink,
+      key: requestKey({}, "cedar-game:" + event.id) });
+  });
+}
+cedarGameWatch = new CedarGameWatcher({
+  file: process.env.CEDAR_GAME_WATCH_FILE || "/persona/cedartoy-game-watch.json",
+  mcpConfig: MCP_CONFIG, canWake: canCedarGameWake, wake: queueCedarGameTurn,
+  intervalMs: +(process.env.CEDAR_GAME_WATCH_INTERVAL_MS || 10000),
+  notify: text => tgChatId ? tgSend(text) : Promise.resolve(),
+});
+cedarGameWatch.start();
+// END_CEDAR_GAME_WATCH_WIRING_V1
 
 app.listen(PORT, () => log(`kelivo-shim on :${PORT} model=${MODEL} thinking=${FORWARD_THINKING}`));
 process.once("SIGTERM", () => { proc?.kill(); process.exit(0); });
