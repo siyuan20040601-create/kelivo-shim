@@ -12,6 +12,9 @@ globalThis.fetch = async (input, options = {}) => {
   }
   if (url === "https://cedar.invalid/") {
     const request = JSON.parse(options.body);
+    if (request.params?.arguments?.action === "cancel_wait") return Response.json({ result: {
+      content: [{ type: "text", text: JSON.stringify({ ok: true, status: "wait_cancelled" }) }],
+    } });
     if (request.params?.arguments?.action !== "rooms") throw new Error("unexpected_test_action");
     const rooms = JSON.parse(fs.readFileSync(process.env.FAKE_CEDAR_ROOMS, "utf8"));
     if (process.env.FAKE_CEDAR_POLLS) fs.appendFileSync(process.env.FAKE_CEDAR_POLLS, "poll\n");

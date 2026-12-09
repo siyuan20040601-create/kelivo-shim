@@ -9,7 +9,7 @@ const blank = () => ({ version: 1, enabled: false, roomIds: [], attempts: {} });
 
 export function gameControl(text) {
   const t = String(text || "").trim();
-  if (/^(?:暂停自动下棋|关闭自动下棋|\/gamewatch\s+off)$/i.test(t)) return { action: "off" };
+  if (/^(?:暂停自动下棋|关闭自动下棋|停止挂等|取消挂等|暂停挂等|\/gamewatch\s+off)$/i.test(t)) return { action: "off" };
   if (/^(?:自动下棋状态|\/gamewatch\s+status)$/i.test(t)) return { action: "status" };
   const m = t.match(/^(?:开启自动下棋|继续自动下棋|\/gamewatch\s+on)(?:\s+([A-Z0-9]{6,32}))?$/i);
   return m ? { action: "on", roomId: m[1]?.toUpperCase() || null } : null;
@@ -87,7 +87,13 @@ export class CedarGameWatcher {
       this.state.attempts = {}; this.lastError = null; this.failures = 0; this.nextPollAt = 0;
     }
     try { this.save(); } catch { this.state = previous; return "设置没能保存，自动下棋状态未改变。"; }
-    if (ctl.action === "off") return "自动下棋已暂停，不会再触发新回合。已经开始处理的这一步会先完成。";
+    if (ctl.action === "off") {
+      // This path runs outside the conversation queue, including while Claude waits.
+      Promise.resolve().then(() => this.cancelWaits()).then(r => {
+        if (r.cancelled) return this.notify("游戏挂等已取消，后台自动下棋也已暂停。已经提交的落子会保留。");
+      }).catch(() => this.notify("后台自动下棋已暂停，但游戏端取消尚未确认，请稍后再发「停止挂等」。")).catch(() => {});
+      return "自动下棋已暂停，正在直接取消游戏等待，不需要等聊天队列。已经提交的落子会保留。";
+    }
     return `自动下棋已开启，每约 ${Math.round(this.intervalMs / 1000)} 秒检查一次${ctl.roomId ? `房间 ${ctl.roomId}` : "你们已开好的零筹码对局"}。轮到我才处理一步，等待时仍能聊天。暂停时发「暂停自动下棋」。`;
   }
 
@@ -96,7 +102,7 @@ export class CedarGameWatcher {
     return `自动下棋：${this.state.enabled ? "已开启" : "已暂停"}\n范围：${scope}\n检查间隔：约 ${Math.round(this.intervalMs / 1000)} 秒\n${this.inFlight ? "正在处理一个回合。" : "等待新回合；聊天忙时会让聊天先走。"}${this.lastError ? "\n最近一次检查未成功，正在退避等待。" : ""}`;
   }
 
-  async readRooms() {
+  async rpc(action, params = {}) {
     let c;
     try {
       c = JSON.parse(fs.readFileSync(this.mcpConfig, "utf8")).mcpServers?.cedartoy;
@@ -107,7 +113,7 @@ export class CedarGameWatcher {
       res = await this.fetch(c.url, { method: "POST", redirect: "error",
         headers: { ...c.headers, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
         body: JSON.stringify({ jsonrpc: "2.0", id: "game-watch", method: "tools/call", params: {
-          name: "play", arguments: { game: "duel", action: "rooms", params: {} },
+          name: "play", arguments: { game: "duel", action, params },
         } }), signal: AbortSignal.timeout(10000) });
     } catch { throw new Error("mcp_network_error"); }
     if (!res.ok) throw new Error(`mcp_http_${res.status}`);
@@ -116,9 +122,34 @@ export class CedarGameWatcher {
     if (j.error || j.result?.isError) throw new Error("mcp_tool_error");
     for (const x of j.result?.content || []) {
       if (x.type !== "text") continue;
-      try { const data = JSON.parse(x.text); if (data?.ok === true && Array.isArray(data.rooms)) return data; } catch {}
+      try { const data = JSON.parse(x.text); if (data?.ok === true) return data; } catch {}
     }
     throw new Error("rooms_response_invalid");
+  }
+
+  async readRooms() {
+    const data = await this.rpc("rooms");
+    if (!Array.isArray(data.rooms)) throw new Error("rooms_response_invalid");
+    return data;
+  }
+
+  async cancelWaits() {
+    if (this.cancelling) return this.cancelling;
+    const task = (async () => {
+      const data = await this.readRooms();
+      const ids = [...new Set(data.rooms.filter(r => r.viewer_role === "ai"
+        && r.viewer_is_participant === true && r.status === "playing" && ROOM.test(r.room_id || ""))
+        .map(r => r.room_id))];
+      let cancelled = 0;
+      for (const room_id of ids) {
+        const result = await this.rpc("cancel_wait", { room_id });
+        if (result.status !== "wait_cancelled") throw new Error("cancel_not_confirmed");
+        cancelled++;
+      }
+      return { cancelled };
+    })();
+    this.cancelling = task;
+    try { return await task; } finally { this.cancelling = null; }
   }
 
   async poll() {

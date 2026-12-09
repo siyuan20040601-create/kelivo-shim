@@ -27,7 +27,9 @@ function fixture(t, overrides = {}) {
     canWake: () => ready, fetchImpl: async (...args) => { calls.push(args); return response(data); },
     wake: async e => { wakes.push(e); return true; }, notify: async s => notices.push(s), ...overrides });
   watcher.control("开启自动下棋");
-  return { watcher, calls, wakes, notices, file, mcpConfig,
+  const realCancel = watcher.cancelWaits.bind(watcher);
+  watcher.cancelWaits = async () => ({ cancelled: 0 });
+  return { watcher, calls, wakes, notices, file, mcpConfig, realCancel,
     time: n => { clock += n; }, data: r => { data = r; }, ready: r => { ready = r; } };
 }
 
@@ -116,8 +118,31 @@ test("explicit controls have a narrow scope; room numbers are never invitation c
   assert.equal(gameControl("我们为什么不能开启自动下棋？"), null);
   assert.equal(gameControl("暂停"), null);
   assert.equal(gameControl("/gamewatch off").action, "off");
+  assert.equal(gameControl("停止挂等").action, "off");
   const prompt = gamePrompt({ roomId: "ROOM1234", game: "gomoku", revision: 3 });
   assert.match(prompt, /不是邀请码/); assert.match(prompt, /一个合法动作/); assert.match(prompt, /wait=false/);
+});
+
+test("stop cancels remote waits outside a running model turn, without another wake", async t => {
+  const f = fixture(t); f.watcher.cancelWaits = f.realCancel;
+  let finish;
+  f.watcher.wake = () => new Promise(r => { finish = r; });
+  const actions = [];
+  f.watcher.fetch = async (_url, options) => {
+    const a = JSON.parse(options.body).params.arguments; actions.push(a.action);
+    if (a.action === "rooms") return response([room()]);
+    assert.equal(a.action, "cancel_wait");
+    assert.equal(a.params.room_id, "ROOM1234");
+    return new Response(JSON.stringify({ result: { content: [{ type: "text",
+      text: JSON.stringify({ ok: true, status: "wait_cancelled" }) }] } }));
+  };
+  await f.watcher.poll(); await settle(); assert.ok(f.watcher.inFlight);
+  assert.match(f.watcher.control("停止挂等"), /正在直接取消/);
+  await settle();
+  assert.ok(actions.includes("cancel_wait")); assert.ok(f.watcher.inFlight);
+  assert.equal(f.watcher.state.enabled, false); assert.equal(f.notices.length, 1);
+  finish(true); await settle(); await f.watcher.poll();
+  assert.equal(f.watcher.inFlight, null);
 });
 
 test("installer preserves a deployment's server and is idempotent", () => {
