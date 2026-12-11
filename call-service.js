@@ -2,7 +2,6 @@
 // It never spawns a model, changes a persona, or cancels the resident process.
 import http from 'node:http';
 import fs from 'node:fs';
-import path from 'node:path';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { atomicWrite } from './session-state.js';
 import { guardSpeech } from './speech-guard.js';
@@ -11,7 +10,25 @@ const BASE = '/call';
 const UUID = /^[a-f0-9-]{36}$/i;
 const escape = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const equal = (a, b) => typeof a === 'string' && typeof b === 'string' && Buffer.byteLength(a) === Buffer.byteLength(b) && timingSafeEqual(Buffer.from(a), Buffer.from(b));
-const MODE = '（网页通话模式，仅本轮：对面用文字与你通话，沿用当前身份、记忆和关系。用英文自然口语回应，简短，通常1–4句。每句英文用<say>...</say>包住，紧接对应中文翻译<sub>...</sub>。只朗读say内的台词，不朗读动作、工具或翻译。不要虚构对方说过的话，不需开场测试或重建会话。）\n';
+const MODE = '（网页通话模式，仅本轮：对面通过通话页面与你交流，沿用当前身份、记忆和关系。用英文自然口语回应，简短，通常1–4句。每句英文用<say>...</say>包住，紧接对应中文翻译<sub>...</sub>。只朗读say内的台词，不朗读动作、工具或翻译。不要虚构对方说过的话，不需开场测试或重建会话。）\n';
+const AUDIO_LIMIT = 5 * 1024 * 1024;
+const AUDIO_TYPES = new Map([['audio/webm','webm'],['audio/mp4','m4a'],['audio/ogg','ogg'],['audio/wav','wav'],['audio/mpeg','mp3']]);
+
+export async function transcribeAudio({ audio, mime, apiKey, modelId = 'scribe_v2', signal, fetcher = fetch }) {
+  const ext = AUDIO_TYPES.get(mime);
+  if (!ext || !audio.length || audio.length > AUDIO_LIMIT) throw new Error('录音格式或长度不合适，请重新录一小段。');
+  const form = new FormData();
+  form.append('file', new Blob([audio], {type:mime}), 'voice.' + ext);
+  form.append('model_id', modelId);
+  form.append('tag_audio_events', 'false');
+  form.append('timestamps_granularity', 'none');
+  const r = await fetcher('https://api.elevenlabs.io/v1/speech-to-text', {method:'POST',headers:{'xi-api-key':apiKey},body:form,signal});
+  if (!r.ok) throw new Error([401,402,429].includes(r.status) ? '语音识别额度或权限暂时不足，可以继续打字。' : '这段录音暂时没有识别成功，可以重录或打字。');
+  const j = await r.json(), text = typeof j.text === 'string' ? j.text.trim() : '';
+  if (!text) throw new Error('这段没听清，请再说一次，或改用打字。');
+  if (text.length > 1200) throw new Error('这段话太长了，请分成两段说。');
+  return text;
+}
 
 export function callLines(raw) {
   const clean = guardSpeech(raw).text.replace(/‖/g, '\n');
@@ -61,7 +78,7 @@ export async function voiceAudio({ line, cfg, apiKey, signal, fetcher = fetch })
   return data;
 }
 
-export function createCallServer({ key, file, upstream, apiKey, name = '对话', reply, voice, speak, now = Date.now } = {}) {
+export function createCallServer({ key, file, upstream, apiKey, sttModel, name = '对话', reply, voice, speak, transcribe, now = Date.now } = {}) {
   if (!key || !file) throw new Error('Call service requires existing authentication and private storage');
   let store = { version: 1, calls: [] };
   if (fs.existsSync(file)) {
@@ -76,6 +93,7 @@ export function createCallServer({ key, file, upstream, apiKey, name = '对话',
   const getVoice = voice || (() => currentVoice({ upstream, key }));
   const getReply = reply || (args => residentReply({ upstream, key, ...args }));
   const getAudio = speak || (args => voiceAudio({ apiKey, ...args }));
+  const getTranscript = transcribe || (args => transcribeAudio({apiKey,modelId:sttModel,...args}));
   const prune = () => {
     for (const [t,s] of sessions) if (s.until < now()) sessions.delete(t);
     for (const [id,j] of jobs) if (j.done && j.at < now() - 15 * 60e3) jobs.delete(id);
@@ -117,7 +135,7 @@ export function createCallServer({ key, file, upstream, apiKey, name = '对话',
   const headers = {
     'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'same-origin',
     'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; media-src 'self' blob:; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-    'Permissions-Policy': 'microphone=(), camera=()',
+    'Permissions-Policy': 'microphone=(self), camera=()',
   };
   const json = (res, status, data) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(data)); };
   const loginPage = message => `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>通话</title><link rel="stylesheet" href="/call/app.css"><body class="door"><main class="login"><span class="eyebrow">A LITTLE CLOSER</span><h1>听见你的声音</h1><p>${escape(message || '输入聊天服务的主密钥，进入我们的通话。')}</p><form method="post" action="/call/login"><label for="key">主密钥</label><input id="key" name="key" type="password" autocomplete="current-password" required><button class="primary" type="submit">进入通话</button></form><small>使用当前聊天服务的主密钥。不是 OB 密码或语音平台密钥。</small></main></body></html>`;
@@ -157,6 +175,28 @@ export function createCallServer({ key, file, upstream, apiKey, name = '对话',
         return json(res,401,{error:'请重新登录通话页面。'});
       }
       if (req.method === 'POST' && !equal(req.headers['x-call-csrf'], session.csrf)) return json(res,403,{error:'页面验证已过期，请刷新。'});
+      if (route === BASE+'/api/transcribe' && req.method === 'POST') {
+        if (session.transcribing) return json(res,409,{error:'上一段录音还在识别，请稍候。'});
+        const mime = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+        if (!AUDIO_TYPES.has(mime)) return json(res,415,{error:'这个录音格式暂不支持，可以改用打字。'});
+        session.recordings = (session.recordings || []).filter(t=>t > now()-60e3);
+        if (session.recordings.length >= 6) return json(res,429,{error:'录音识别有些频繁，请稍候再试。'});
+        if (Number(req.headers['content-length']) > AUDIO_LIMIT) return json(res,413,{error:'录音太长，请分成小段。'});
+        session.transcribing = true;
+        const abort = new AbortController();
+        const disconnected = () => { if (!res.writableFinished) abort.abort(); };
+        res.once('close', disconnected);
+        try {
+          let bytes=0;const chunks=[];
+          for await(const chunk of req){bytes+=chunk.length;if(bytes>AUDIO_LIMIT)return json(res,413,{error:'录音太长，请分成小段。'});chunks.push(chunk);}
+          if (!bytes) return json(res,400,{error:'没有录到声音，请重新录音。'});
+          session.recordings.push(now());
+          const text = await getTranscript({audio:Buffer.concat(chunks),mime,signal:AbortSignal.any([abort.signal,AbortSignal.timeout(45000)])});
+          if (!res.destroyed) return json(res,200,{text});
+        } catch (e) { if(!res.destroyed)return json(res,502,{error:abort.signal.aborted?'录音识别已取消。':e.message}); }
+        finally {session.transcribing=false;res.off('close',disconnected);}
+        return;
+      }
       if ((route === BASE || route === BASE + '/') && req.method === 'GET') { res.setHeader('Content-Type','text/html; charset=utf-8'); return res.end(fs.readFileSync(new URL('./web/call-app.html',import.meta.url))); }
       if (route === BASE+'/api/state' && req.method === 'GET') return json(res,200,{name,csrf:session.csrf,busy:!!active,activeJob:active?.id || null,calls:store.calls.map(c=>({id:c.id,started:c.started,ended:c.ended,count:c.messages.length})).reverse()});
       if (route === BASE+'/api/calls' && req.method === 'POST') {

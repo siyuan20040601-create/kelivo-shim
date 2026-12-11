@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { createCallServer, callLines, residentReply, voiceAudio } from '../call-service.js';
+import { createCallServer, callLines, residentReply, voiceAudio, transcribeAudio } from '../call-service.js';
 
 async function setup(options={}) {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'voice-call-')),file=path.join(dir,'calls.json');
@@ -13,7 +13,7 @@ async function setup(options={}) {
   server.listen(0,'127.0.0.1');await new Promise(r=>server.once('listening',r));
   const origin='http://127.0.0.1:'+server.address().port;
   let cookie='',csrf='';
-  const req=async(route,body,extra={})=>fetch(origin+'/call'+route,{method:body===undefined?'GET':'POST',redirect:'manual',headers:{Cookie:cookie,Origin:origin,'Content-Type':'application/json','x-call-csrf':csrf,...extra},...(body===undefined?{}:{body:JSON.stringify(body)})});
+  const req=async(route,body,extra={})=>fetch(origin+'/call'+route,{method:body===undefined?'GET':'POST',redirect:'manual',headers:{Cookie:cookie,Origin:origin,'Content-Type':'application/json','x-call-csrf':csrf,...extra},...(body===undefined?{}:{body:Buffer.isBuffer(body)?body:JSON.stringify(body)})});
   const login=async()=>{const r=await req('/login',{key:'existing-shim-key'});cookie=r.headers.get('set-cookie').split(';')[0];csrf=(await(await req('/api/state')).json()).csrf;return r;};
   const call=async()=>(await(await req('/api/calls',{})).json()).id;
   const finish=async(id)=>(await req('/api/turn/'+id+'/events')).text();
@@ -67,4 +67,41 @@ test('resident adapter reuses authenticated existing conversation and idempotenc
   let tts;
   const data=await voiceAudio({line:{spoken:'Hello.'},cfg:{voiceId:'old-voice',modelId:'old-model',speed:.85,style:.35},apiKey:'tts-secret',signal:new AbortController().signal,fetcher:async(url,opts)=>{tts={url,opts};return new Response('mp3');}});
   assert.equal(data.toString(),'mp3');assert.match(tts.url,/old-voice\/stream/);assert.deepEqual(JSON.parse(tts.opts.body),{text:'Hello.',model_id:'old-model',voice_settings:{speed:.85,style:.35}});
+});
+
+test('microphone transcription is authenticated, bounded and preview-only until the user sends',async()=>{
+  let uploads=0;
+  const s=await setup({transcribe:async({audio,mime})=>{uploads++;assert.equal(mime,'audio/mp4');assert.equal(audio.toString(),'private audio fixture');return '你好，今天好吗？';}});
+  try{
+    assert.equal((await s.req('/api/transcribe',Buffer.from('private audio fixture'),{'Content-Type':'audio/mp4'})).status,401);
+    await s.login();
+    assert.equal((await s.req('/api/transcribe',Buffer.from('a'),{'Content-Type':'text/html'})).status,415);
+    assert.equal((await s.req('/api/transcribe',Buffer.from('a'),{'Content-Type':'audio/mp4','x-call-csrf':'bad'})).status,403);
+    assert.equal((await s.req('/api/transcribe',Buffer.alloc(0),{'Content-Type':'audio/mp4'})).status,400);
+    const r=await s.req('/api/transcribe',Buffer.from('private audio fixture'),{'Content-Type':'audio/mp4;codecs=mp4a.40.2'});
+    assert.equal(r.status,200);assert.deepEqual(await r.json(),{text:'你好，今天好吗？'});
+    assert.equal(uploads,1);assert.deepEqual(s.counts(),{replies:0,spoken:0});
+    assert.deepEqual(JSON.parse(fs.readFileSync(s.file)).calls,[]);
+    assert.equal((await s.req('/api/transcribe',Buffer.alloc(5*1024*1024+1),{'Content-Type':'audio/mp4'})).status,413);
+  }finally{await s.close();}
+});
+test('concurrent recordings and repeated recognition attempts cannot duplicate provider spending',async()=>{
+  let resolve;
+  const s=await setup({transcribe:()=>new Promise(r=>{resolve=r;})});
+  try{
+    await s.login();const audio=Buffer.from('voice');
+    const first=s.req('/api/transcribe',audio,{'Content-Type':'audio/webm'});
+    while(!resolve)await new Promise(r=>setTimeout(r,5));
+    assert.equal((await s.req('/api/transcribe',audio,{'Content-Type':'audio/webm'})).status,409);
+    resolve('hello');assert.equal((await first).status,200);
+  }finally{await s.close();}
+});
+test('speech recognition sends only audio and provider configuration; blank or rejected audio does not become a model turn',async()=>{
+  let captured;
+  const text=await transcribeAudio({audio:Buffer.from('voice'),mime:'audio/mp4',apiKey:'private-api',signal:new AbortController().signal,fetcher:async(url,opts)=>{captured={url,opts};return Response.json({text:' 你好。 '});}});
+  assert.equal(text,'你好。');assert.equal(captured.url,'https://api.elevenlabs.io/v1/speech-to-text');
+  assert.equal(captured.opts.headers['xi-api-key'],'private-api');assert.equal(captured.opts.body.get('model_id'),'scribe_v2');assert.equal(captured.opts.body.get('file').name,'voice.m4a');
+  assert.equal(captured.opts.body.get('file').type,'audio/mp4');assert.equal(captured.opts.body.has('language_code'),false);
+  await assert.rejects(transcribeAudio({audio:Buffer.from('voice'),mime:'audio/webm',fetcher:async()=>Response.json({text:''})}),/没听清/);
+  await assert.rejects(transcribeAudio({audio:Buffer.from('voice'),mime:'audio/webm',fetcher:async()=>new Response('',{status:402})}),/额度或权限/);
 });

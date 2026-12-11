@@ -3,10 +3,13 @@
 `/call` is an optional, separate web service. The user types, the existing
 resident Claude conversation answers, and the existing ElevenLabs voice reads
 the English dialogue. Each `<say>English</say><sub>中文</sub>` pair is displayed
-with the corresponding audio. No microphone is requested. Audio begins after
+with the corresponding audio. A separate microphone button can record a short
+utterance (at most 60 seconds / 5 MiB), transcribe through ElevenLabs Scribe,
+and place the result in the editable composer. The user checks and sends it;
+transcription alone never submits a model turn. Audio begins after
 the model's text turn finishes; sentences are then generated and played in order.
 
-The UI includes a soft amber audio-reactive orb, a timer, keyboard, hangup,
+The UI includes a soft amber audio-reactive orb, a timer, microphone, keyboard, hangup,
 mute, interrupt, replay, and authenticated call history. Browser autoplay
 restrictions are handled by activating AudioContext on the connect tap and
 showing an explicit resume button if required.
@@ -28,6 +31,15 @@ existing reverse proxy and route `/call` and `/call/*` to it **without stripping
 the prefix**. Preserve Host and Origin; TLS is required for the secure cookie.
 The login uses the existing shim key, with same-origin POST checks, rate limiting,
 HttpOnly Secure SameSite=Strict cookies, and a per-session CSRF token.
+
+Microphone access is requested only when the user taps it. Choose a recording
+format supported by the current browser (including MP4 for Safari). Stop tracks
+on hangup, cancel, page hide, recording errors, or the duration/size limit.
+Raw audio is transient and is sent only to the existing speech provider for
+transcription. A rate-limited, authenticated same-origin endpoint performs it;
+provider keys stay on the server. A recording never becomes a chat message
+without the user's Send action. This version is tap-to-record, not continuous
+hands-free listening. `CALL_STT_MODEL` optionally overrides `scribe_v2`.
 
 The service fetches `/voice` privately at the start of each spoken reply, so
 runtime voice ID, model, speed, and voice settings follow the existing bot.
