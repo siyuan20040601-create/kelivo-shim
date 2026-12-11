@@ -77,7 +77,9 @@ test('only server-issued conversation IDs reach the resident; duplicate provider
     await s.login();const c=await s.connect();
     const stranger=s.socket('unissued-conversation');s.callbacks.onInit(stranger.conversationId,stranger);assert.equal(stranger.closed,1);
     await s.callbacks.onTranscript([{role:'user',content:'untrusted'}],new AbortController().signal,stranger);assert.equal(calls,0);
-    const socket=s.socket('conv-1');s.callbacks.onInit('conv-1',socket);const t=[{role:'user',content:'你好'}];
+    const retired=s.socket('conv-1');s.callbacks.onInit('conv-1',retired);
+    const socket=s.socket('conv-1');s.callbacks.onInit('conv-1',socket);s.callbacks.onDisconnect(retired);assert.equal(retired.closed,1);
+    const t=[{role:'user',content:'你好'}];
     await s.callbacks.onTranscript(t,new AbortController().signal,socket);
     await s.callbacks.onTranscript(t,new AbortController().signal,socket);assert.equal(calls,1);
     const history=await(await s.req('/api/calls/'+c.callId)).json();assert.equal(history.messages.length,1);assert.equal(history.messages[0].state,'complete');

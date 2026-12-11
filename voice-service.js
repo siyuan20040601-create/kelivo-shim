@@ -64,7 +64,7 @@ export function createVoiceService({key,file,name='通话',createToken,residentR
     }catch{if(!res.headersSent)json(res,500,{error:'通话暂时中断了，请稍后再试。'});else res.end();}
   });
   const callbacks={debug:false,
-    onInit(conversationId,socket){const c=active();if(!c||c.conversationId!==conversationId){socket.close();return;}sockets.get(conversationId)?.close();sockets.set(conversationId,socket);},
+    onInit(conversationId,socket){const c=active();if(!c||c.conversationId!==conversationId){socket.close();return;}const old=sockets.get(conversationId);sockets.set(conversationId,socket);old?.close();},
     onTranscript(transcript,signal,socket){
       const c=store.calls.find(c=>c.conversationId===socket.conversationId&&!c.ended);
       if(!c||sockets.get(socket.conversationId)!==socket)return;
@@ -87,7 +87,7 @@ export function createVoiceService({key,file,name='通话',createToken,residentR
       pending.set(input.id,chain);chain.finally(()=>pending.delete(input.id)).catch(()=>{});
       return chain;
     },
-    onClose(socket){const c=store.calls.find(c=>c.conversationId===socket.conversationId);if(c&&!c.ended){c.ended=new Date(now()).toISOString();save();}sockets.delete(socket.conversationId);},
+    onClose(socket){if(sockets.get(socket.conversationId)!==socket)return;const c=store.calls.find(c=>c.conversationId===socket.conversationId);if(c&&!c.ended){c.ended=new Date(now()).toISOString();save();}sockets.delete(socket.conversationId);},
     onDisconnect(socket){callbacks.onClose(socket);},
     onError(){/* Provider errors must not dump transcript, keys or tokens. */},
   };

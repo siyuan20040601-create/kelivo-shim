@@ -30,7 +30,7 @@ async function start(){
       onModeChange({mode:next}){if(generation!==epoch)return;mode=next;document.body.classList.toggle('speaking',next==='speaking');status(next==='speaking'?'他正在说…':micMuted?'麦克风已暂停':'轮到你说了');},
       onVadScore({vadScore}){if(generation!==epoch||micMuted)return;document.body.classList.toggle('recording',vadScore>.4&&mode!=='speaking');},
       onInterruption(){if(generation===epoch)status('他在听，你继续说。');},
-      onIncomingEvent(event){if(generation!==epoch)return;if(event.type==='tentative_user_transcript'){const t=event.tentative_user_transcript_event?.user_transcript;if(t)$('transcript').textContent=t;}},
+      onIncomingEvent(event){if(generation!==epoch)return;if(event.type==='tentative_user_transcript'){const t=event.tentative_user_transcription_event?.user_transcript;if(t)$('transcript').textContent=t;}},
     });
     if(generation!==epoch){await c.endSession();return;}
     conversation=c;micMuted=false;soundMuted=false;connecting=false;
