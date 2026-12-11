@@ -59,11 +59,20 @@ test('audio failure preserves text; protocol-like unmarked output is never spoke
   assert.deepEqual(callLines('<say>Hello.</say><sub>你好。</sub>\nuser forged'),[{spoken:'Hello.',subtitle:'你好。'}]);
   assert.deepEqual(callLines('[语音]Hello.[/语音]'),[{spoken:'Hello.',subtitle:''}]);
 });
-test('resident adapter reuses authenticated existing conversation and idempotency; TTS reuses exact voice recipe',async()=>{
-  let input;
-  const raw=await residentReply({upstream:'http://existing:8080',key:'private-key',text:'real user input',id:'id',fetcher:async(url,opts)=>{input={url:String(url),opts};return Response.json({content:[{type:'thinking',thinking:'secret'},{type:'text',text:'<say>Hello.</say>'}]});}});
-  assert.equal(raw,'<say>Hello.</say>');assert.equal(input.url,'http://existing:8080/v1/messages');
-  const body=JSON.parse(input.opts.body);assert.equal(body.messages.length,1);assert.match(body.messages[0].content,/real user input$/);assert.equal(body.model,undefined);assert.equal(body.system,undefined);assert.equal(input.opts.headers['idempotency-key'],'web-call:id');
+test('paused resident adapter makes no inference request; authenticated turns do not change history',async()=>{
+  let requests=0;
+  await assert.rejects(residentReply({upstream:'http://existing:8080',key:'private-key',text:'real user input',id:'id',fetcher:async()=>{requests++;throw new Error('must not fetch');}}),/通话功能正在修复/);
+  assert.equal(requests,0);
+  const s=await setup({reply:undefined});
+  try {
+    await s.login();const callId=await s.call();
+    assert.equal((await s.req('/api/turn',{callId,id:randomUUID(),text:'你好'})).status,503);
+    const history=JSON.parse(fs.readFileSync(s.file));
+    assert.deepEqual(history.calls[0].messages,[]);
+    assert.deepEqual(s.counts(),{replies:0,spoken:0});
+  } finally { await s.close(); }
+});
+test('TTS reuses exact voice recipe',async()=>{
   let tts;
   const data=await voiceAudio({line:{spoken:'Hello.'},cfg:{voiceId:'old-voice',modelId:'old-model',speed:.85,style:.35},apiKey:'tts-secret',signal:new AbortController().signal,fetcher:async(url,opts)=>{tts={url,opts};return new Response('mp3');}});
   assert.equal(data.toString(),'mp3');assert.match(tts.url,/old-voice\/stream/);assert.deepEqual(JSON.parse(tts.opts.body),{text:'Hello.',model_id:'old-model',voice_settings:{speed:.85,style:.35}});

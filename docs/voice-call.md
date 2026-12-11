@@ -1,5 +1,20 @@
 # Typed voice calls
 
+**Status: paused after a shared-conversation regression.** The previous adapter
+prepended English dialogue and subtitle-tag instructions to real user turns.
+Those instructions continued to influence ordinary Telegram replies despite
+being described as turn-local. The adapter and authenticated turn endpoint now
+refuse production inference without writing a message or calling the model.
+Keep the deployed sidecar stopped and its reverse-proxy route in maintenance.
+Existing chat/session/history files must not be cleared or edited to remove
+the incident. Any corrective message to the live conversation requires the
+owner's explicit approval. A future speech renderer must keep presentation
+formatting and translation outside the resident conversation; it must also
+preserve the current system context. Unit tests with mocked replies below
+validate components, not cross-channel behavior in a persistent model session.
+
+The following describes the paused prototype, not a currently available service.
+
 `/call` is an optional, separate web service. The user types, the existing
 resident Claude conversation answers, and the existing ElevenLabs voice reads
 the English dialogue. Each `<say>English</say><sub>中文</sub>` pair is displayed

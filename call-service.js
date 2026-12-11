@@ -10,7 +10,6 @@ const BASE = '/call';
 const UUID = /^[a-f0-9-]{36}$/i;
 const escape = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const equal = (a, b) => typeof a === 'string' && typeof b === 'string' && Buffer.byteLength(a) === Buffer.byteLength(b) && timingSafeEqual(Buffer.from(a), Buffer.from(b));
-const MODE = '（网页通话模式，仅本轮：对面通过通话页面与你交流，沿用当前身份、记忆和关系。用英文自然口语回应，简短，通常1–4句。每句英文用<say>...</say>包住，紧接对应中文翻译<sub>...</sub>。只朗读say内的台词，不朗读动作、工具或翻译。不要虚构对方说过的话，不需开场测试或重建会话。）\n';
 const AUDIO_LIMIT = 5 * 1024 * 1024;
 const AUDIO_TYPES = new Map([['audio/webm','webm'],['audio/mp4','m4a'],['audio/ogg','ogg'],['audio/wav','wav'],['audio/mpeg','mp3']]);
 
@@ -45,17 +44,12 @@ export function callLines(raw) {
   return [];
 }
 
-export async function residentReply({ upstream, key, text, id, fetcher = fetch }) {
-  const r = await fetcher(new URL('/v1/messages', upstream), {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-api-key': key, 'idempotency-key': 'web-call:' + id },
-    body: JSON.stringify({ stream: false, messages: [{ role: 'user', content: MODE + text }] }),
-    signal: AbortSignal.timeout(10 * 60e3),
-  });
-  if (!r.ok) throw new Error(r.status === 409 ? '会话正在处理这条消息，请稍候。' : '张辰暂时没有接上，请稍后再试。');
-  const j = await r.json();
-  const raw = (j.content || []).filter(b => b.type === 'text').map(b => b.text || '').join('');
-  if (!raw.trim()) throw new Error('这次没有收到回复，稍后再试。');
-  return raw.slice(0, 24000);
+// A format instruction inside a user turn persists in the shared conversation.
+// "Only this turn" did not isolate it from subsequent Telegram replies. Keep
+// production inference disabled until speech presentation can happen outside
+// the resident dialogue, without changing its format, language or system text.
+export async function residentReply() {
+  throw new Error('通话功能正在修复，请在原来的聊天窗口继续聊天。');
 }
 
 export async function currentVoice({ upstream, key, fetcher = fetch }) {
@@ -175,6 +169,9 @@ export function createCallServer({ key, file, upstream, apiKey, sttModel, name =
         return json(res,401,{error:'请重新登录通话页面。'});
       }
       if (req.method === 'POST' && !equal(req.headers['x-call-csrf'], session.csrf)) return json(res,403,{error:'页面验证已过期，请刷新。'});
+      if (route === BASE+'/api/turn' && req.method === 'POST' && !reply) {
+        return json(res,503,{error:'通话功能正在修复，请在原来的聊天窗口继续聊天。'});
+      }
       if (route === BASE+'/api/transcribe' && req.method === 'POST') {
         if (session.transcribing) return json(res,409,{error:'上一段录音还在识别，请稍候。'});
         const mime = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
