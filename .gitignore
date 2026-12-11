@@ -1,4 +1,5 @@
 node_modules/
+web/voice-app.bundle.js
 gmail-auth/
 .mcp.json
 *.stickers-runtime.json

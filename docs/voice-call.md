@@ -1,4 +1,58 @@
-# Typed voice calls
+# Voice calls
+
+## Speech Engine implementation
+
+The current implementation uses the official ElevenLabs Speech Engine and
+browser SDK, with WebRTC microphone input, automatic turn detection, visible
+speech transcripts, the existing voice ID, and spoken responses. The primary
+interface is speaking, with microphone pause, speaker mute and hangup. The
+public `/call/preview` page renders the interface without microphone access,
+provider tokens or model requests. `/call` requires the existing chat key.
+
+Build `deploy/voice/Dockerfile`, which pins SDK dependencies in the separate
+`deploy/voice/package-lock.json`; the resident Claude CLI dependencies are not
+changed. The config includes the existing `shimKey`, `elevenlabsKey`, `upstream`,
+`name`, plus `wsUrl` (the public authenticated `/call/speech/ws` URL), `engineId`,
+and `residentStateFile` (the existing state.json mounted **read-only**). Mount
+the containing session directory read-only, because atomic state updates replace
+the file inode. Never copy private state into an image or the public repository.
+Private call records use a separate `/data/voice-calls.json` file.
+
+Run `node deploy/voice/configure.js` once with the private config writable to
+create/update a private Speech Engine. Then mount the config read-only and run
+`node deploy/voice/server.js`. Proxy `/call` and `/call/*` without stripping the
+prefix. ElevenLabs authenticates its upstream WebSocket using the official
+SDK's JWT verification; never disable authentication. Browser conversation tokens
+require owner login, same-origin POST and CSRF, and are rate limited. An upstream
+conversation ID must also match a token issued by this service before it can
+reach the resident model. API keys never reach the browser.
+
+`voice-bridge.js` submits only the user's latest actual speech transcript. It
+copies the current resident `context.system` verbatim and never adds formatting,
+language, personality, test or memory instructions. The provider's full history
+is not replayed into the persistent model. No model is contacted on page load,
+login, token creation or connection alone. The existing resident process is
+neither replaced nor cancelled by interruption or hangup. Completed replies are
+retained even when playback is interrupted; uncertain turns never auto-resubmit.
+
+Speech uses the natural reply, preferring existing `[语音]` blocks when present.
+It does not force English in the shared session. A separate translation layer
+would be needed to always speak English while preserving Chinese text replies.
+The original voice configuration is read before each call; provider-supported
+voice ID, model, speed, stability and similarity fields follow it. The original
+chat voice configuration itself is never updated.
+
+Microphone audio is handled by ElevenLabs. Provider audio recording is disabled,
+with call transcript retention set to one day; the original resident history and
+local call text are governed separately. Calls end when the page is hidden.
+This is browser voice chat, not a native Telegram call. Test on the actual phone;
+desktop component tests do not establish microphone permission or audio quality.
+
+`node --test test/voice-engine.test.js` checks owner token gating, preserving the
+current system exactly, no added instructions/history replay, idempotency, token
+conversation binding, interruption/hangup behavior, and uncertain recovery.
+
+## Retired typed-call prototype
 
 **Status: paused after a shared-conversation regression.** The previous adapter
 prepended English dialogue and subtitle-tag instructions to real user turns.
