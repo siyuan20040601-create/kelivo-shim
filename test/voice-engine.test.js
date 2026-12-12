@@ -43,11 +43,12 @@ test('engine settings preserve the original voice identity and protect private c
   assert.deepEqual(v.tts,{voiceId:'original-voice',modelId:'original-model',speed:.8,stability:.6,similarityBoost:.7,textNormalisationType:'elevenlabs'});
   assert.equal(v.auth.enableAuth,true);assert.equal(v.privacy.recordVoice,false);assert.equal(v.callLimits.burstingEnabled,false);
   assert.equal(v.turn.speculativeTurn,false);assert.equal(v.overrides.firstMessage,false);assert.equal(v.callLimits.agentConcurrencyLimit,1);
+  assert.equal(v.turn.silenceEndCallTimeout,-1);assert.equal(v.conversation.maxDurationSeconds,1800);
 });
 
-async function setup(residentReply=async()=> '自然回复。',renderReply=async({text})=>[{en:'An English reply.',zh:text}]){
+async function setup(residentReply=async()=> '自然回复。',renderReply=async({text})=>[{en:'An English reply.',zh:text}],options={}){
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'voice-engine-')),file=path.join(dir,'calls.json');let tokens=0;
-  const s=createVoiceService({key:'existing-key',file,residentReply,renderReply,createToken:async()=>({token:'private-room-token',conversationId:'conv-'+(++tokens)})});
+  const s=createVoiceService({...options,key:'existing-key',file,residentReply,renderReply,createToken:async()=>({token:'private-room-token',conversationId:'conv-'+(++tokens)})});
   s.server.listen(0,'127.0.0.1');await new Promise(r=>s.server.once('listening',r));const origin='http://127.0.0.1:'+s.server.address().port;let cookie='',csrf='';
   const req=(route,body,headers={})=>fetch(origin+'/call'+route,{method:body===undefined?'GET':'POST',redirect:'manual',headers:{Cookie:cookie,Origin:origin,'Content-Type':'application/json','x-call-csrf':csrf,...headers},...(body===undefined?{}:{body:JSON.stringify(body)})});
   const login=async()=>{const r=await req('/login',{key:'existing-key'});cookie=r.headers.get('set-cookie').split(';')[0];csrf=(await(await req('/api/state')).json()).csrf;return r;};
@@ -119,6 +120,35 @@ test('interruptions and hangup stop speech while the real resident turn finishes
     const pending=s.callbacks.onTranscript([{role:'user',content:'真实发言'}],controller.signal,socket);
     while(!resolve)await new Promise(r=>setTimeout(r,1));controller.abort();await s.req('/api/end',{callId:c.callId});resolve('回复已经完成。');await pending;
     const history=await(await s.req('/api/calls/'+c.callId)).json();assert.equal(history.messages[0].reply,'回复已经完成。');assert.equal(history.messages[0].state,'complete');assert.deepEqual(socket.sent,[]);assert.equal(calls,1);
+  }finally{await s.close();}
+});
+
+test('a provider retry takes over a cancelled reply without submitting the user utterance twice',async()=>{
+  let resolveReply,started,calls=0,translated=0;const began=new Promise(r=>{started=r;});
+  const s=await setup(()=>{calls++;started();return new Promise(r=>{resolveReply=r;});},async()=>{translated++;return[{en:'I am here.',zh:'我在。'}];});
+  try{
+    await s.login();const c=await s.connect(),socket=s.socket('conv-1'),old=new AbortController(),retry=new AbortController();s.callbacks.onInit('conv-1',socket);
+    const transcript=[{role:'user',content:'你在吗？'}],first=s.callbacks.onTranscript(transcript,old.signal,socket);await began;
+    old.abort();const second=s.callbacks.onTranscript(transcript,retry.signal,socket);resolveReply('我在。');await Promise.all([first,second]);
+    assert.equal(calls,1);assert.equal(translated,1);assert.deepEqual(socket.sent,['I am here.']);
+    const saved=JSON.parse(fs.readFileSync(s.file)).calls[0];assert.equal(saved.messages.length,1);assert.equal(saved.messages[0].state,'complete');assert.equal(saved.messages[0].renderState,'ready');assert.ok(saved.messages[0].responseSentAt);
+    const live=await(await s.req('/api/live/'+c.callId)).json();assert.equal(live.message.stage,'playback');assert.ok(live.message.at);
+  }finally{await s.close();}
+});
+
+test('retry during cancelled English rendering recovers presentation only and applies the name glossary',async()=>{
+  let rendering,calls=0,translations=0;const began=new Promise(r=>{rendering=r;});
+  const s=await setup(async()=>{calls++;return "Mwah. Sleep well, An'an.";},async({signal})=>{
+    translations++;if(translations===1){rendering();await new Promise((resolve,reject)=>signal.addEventListener('abort',()=>reject(new Error('cancelled')),{once:true}));}
+    return[{en:"Mwah. Sleep well, An'an.",zh:"啵。睡吧，An'an。"}];
+  },{captionNames:[{en:"An'an",zh:'安安'}]});
+  try{
+    await s.login();const c=await s.connect(),socket=s.socket('conv-1'),old=new AbortController();s.callbacks.onInit('conv-1',socket);
+    const transcript=[{role:'user',content:'晚安。'}],first=s.callbacks.onTranscript(transcript,old.signal,socket);await began;
+    old.abort();const retry=s.callbacks.onTranscript(transcript,new AbortController().signal,socket);await Promise.all([first,retry]);
+    assert.equal(calls,1);assert.equal(translations,2);assert.deepEqual(socket.sent,["Mwah. Sleep well, An'an."]);
+    const saved=JSON.parse(fs.readFileSync(s.file)).calls[0].messages[0];assert.equal(saved.reply,"Mwah. Sleep well, An'an.");assert.equal(saved.segments[0].zh,'啵。睡吧，安安。');
+    await s.req('/api/end',{callId:c.callId,reason:'provider-error'});const detail=await(await s.req('/api/calls/'+c.callId)).json();assert.equal(detail.endReason,'provider-error');assert.equal(detail.clientEndReason,'provider-error');
   }finally{await s.close();}
 });
 

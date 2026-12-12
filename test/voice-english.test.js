@@ -1,11 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {englishSegments,renderEnglish} from '../voice-english.js';
+import {englishSegments,renderEnglish,subtitleNames} from '../voice-english.js';
 import {CaptionTimeline,CaptionPlayback,groupCaptionSegments} from '../web/voice-captions.js';
 
 test('English-only spoken text is validated independently of Chinese subtitles',()=>{
   assert.deepEqual(englishSegments({segments:[{en:' I am here. ',zh:' 我在。 '}]}),[{en:'I am here.',zh:'我在。'}]);
   for(const segments of [[{en:'我在。',zh:'我在。'}],[{en:'',zh:'我在。'}],[],[{en:'Hello.',zh:''}]])assert.throws(()=>englishSegments(segments));
+});
+test('configured proper names are Chinese in subtitles while spoken English stays unchanged',()=>{
+  const names=[{zh:'安安',en:"An'an",aliases:['An’an','An An','AnAn','An-an']}];
+  for(const alias of ["An'an",'An’an','An An','AnAn','an-an']){
+    const input={en:"Mwah. Sleep well, An'an.",zh:'啵。睡吧，'+alias+'。'};
+    assert.deepEqual(englishSegments([input],{names}),[{en:input.en,zh:'啵。睡吧，安安。'}]);
+    assert.equal(input.zh,'啵。睡吧，'+alias+'。');
+  }
+  assert.equal(subtitleNames('Banana 和 AnAn 都在。',names),'Banana 和 安安 都在。');
+  assert.equal(subtitleNames('A+B', [{zh:'甲乙',en:'A+B'}]),'甲乙');
 });
 test('presentation renderer sends only dialogue to the private worker, not a resident prompt',async()=>{
   let request;

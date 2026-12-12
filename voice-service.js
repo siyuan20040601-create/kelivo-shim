@@ -8,17 +8,17 @@ import { englishSegments } from './voice-english.js';
 const eq=(a,b)=>typeof a==='string'&&typeof b==='string'&&Buffer.byteLength(a)===Buffer.byteLength(b)&&timingSafeEqual(Buffer.from(a),Buffer.from(b));
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
-export function createVoiceService({key,file,name='通话',createToken,residentReply,renderReply,now=Date.now}) {
+export function createVoiceService({key,file,name='通话',captionNames=[],createToken,residentReply,renderReply,now=Date.now}) {
   if (!key || !file || !createToken || !residentReply || !renderReply) throw new Error('Voice service configuration incomplete');
   const sessions=new Map(),sockets=new Map(),pending=new Map(),captionStreams=new Map();let failures=[],issuing=false,chain=Promise.resolve(),liveSequence=0;
   let store=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):{version:1,calls:[]};
   if(store.version!==1||!Array.isArray(store.calls))throw new Error('Refusing to replace invalid voice history');
-  for(const c of store.calls){c.ended||=new Date(now()).toISOString();for(const m of c.messages)if(m.state==='pending')m.state='uncertain';}
-  const liveState=c=>{const m=c.messages.at(-1);return {revision:`${m?`${m.id}:${m.state}:${m.renderState}`:'empty'}:${c.ended||''}`,sequence:liveSequence,speed:c.speed||1,ended:!!c.ended,message:m?{id:m.id,text:m.text,state:m.state,renderState:m.renderState,segments:m.segments||[],error:m.renderError||m.error||null}:null};};
+  for(const c of store.calls){if(!c.ended){c.ended=new Date(now()).toISOString();c.endReason||='service-restarted';}for(const m of c.messages)if(m.state==='pending')m.state='uncertain';}
+  const liveState=c=>{const m=c.messages.at(-1);return {revision:`${m?`${m.id}:${m.state}:${m.renderState}:${m.stage||''}`:'empty'}:${c.ended||''}`,sequence:liveSequence,speed:c.speed||1,ended:!!c.ended,endReason:c.endReason||null,message:m?{id:m.id,text:m.text,at:m.at,stage:m.stage||null,state:m.state,renderState:m.renderState,segments:m.segments||[],error:m.renderError||m.error||null}:null};};
   const publish=c=>{const streams=captionStreams.get(c.id);if(!streams)return;const value=liveState(c);for(const stream of streams){if(stream.revision!==value.revision&&!stream.res.destroyed){stream.res.write('data: '+JSON.stringify(value)+'\n\n');stream.revision=value.revision;}if(c.ended)stream.res.end();}};
   const save=()=>{atomicWrite(file,JSON.stringify(store)+'\n');liveSequence++;for(const c of store.calls)publish(c);};save();
   const active=()=>store.calls.find(c=>!c.ended&&now()-Date.parse(c.started)<31*60000);
-  const end=c=>{if(c){c.ended||=new Date(now()).toISOString();sockets.get(c.conversationId)?.close();sockets.delete(c.conversationId);save();}};
+  const end=(c,reason='manual')=>{if(c){c.ended||=new Date(now()).toISOString();c.endReason||=reason;sockets.get(c.conversationId)?.close();sockets.delete(c.conversationId);save();}};
   const json=(res,status,data)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8'});res.end(JSON.stringify(data));};
   const body=async req=>{let size=0,parts=[];for await(const p of req){size+=p.length;if(size>8000)throw new Error('body too large');parts.push(p);}const s=Buffer.concat(parts).toString();return req.headers['content-type']?.includes('application/json')?JSON.parse(s||'{}'):Object.fromEntries(new URLSearchParams(s));};
   const login=message=>`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>语音通话</title><link rel="stylesheet" href="/call/app.css"><body class="door"><main class="login"><span class="eyebrow">A LITTLE CLOSER</span><h1>听见彼此</h1><p>${esc(message||'输入原聊天服务的主密钥，进入语音通话。')}</p><form method="post" action="/call/login"><label for="key">主密钥</label><input id="key" name="key" type="password" autocomplete="current-password" required><button class="primary">进入通话</button></form><small>接通后可以直接说话，页面会显示识别文字。</small></main></body></html>`;
@@ -66,7 +66,7 @@ export function createVoiceService({key,file,name='通话',createToken,residentR
           return json(res,200,{token:t.token,callId:c.id});
         }catch{return json(res,502,{error:'语音服务暂时未接通，请稍后再试。'});}finally{issuing=false;}
       }
-      if(route==='/call/api/end'&&req.method==='POST'){const b=await body(req);end(store.calls.find(c=>c.id===b.callId));return json(res,200,{ok:true});}
+      if(route==='/call/api/end'&&req.method==='POST'){const b=await body(req),c=store.calls.find(c=>c.id===b.callId);const reason=['manual','page-hidden','page-unloaded','client-error','provider-ended','provider-error'].includes(b.reason)?b.reason:'manual';if(c)c.clientEndReason=reason;end(c,reason);return json(res,200,{ok:true});}
       const stream=route.match(/^\/call\/api\/live\/([a-f0-9-]{36})\/events$/i);
       if(stream&&req.method==='GET'){
         const c=store.calls.find(c=>c.id===stream[1]);if(!c)return json(res,404,{error:'找不到这段通话。'});
@@ -86,10 +86,21 @@ export function createVoiceService({key,file,name='通话',createToken,residentR
         return json(res,200,value);
       }
       const m=route.match(/^\/call\/api\/calls\/([a-f0-9-]{36})$/i);
-      if(m&&req.method==='GET'){const c=store.calls.find(c=>c.id===m[1]);return json(res,c?200:404,c?{id:c.id,started:c.started,ended:c.ended,messages:c.messages}:{error:'找不到这段通话。'});}
+      if(m&&req.method==='GET'){const c=store.calls.find(c=>c.id===m[1]);return json(res,c?200:404,c?{id:c.id,started:c.started,ended:c.ended,endReason:c.endReason||null,clientEndReason:c.clientEndReason||null,messages:c.messages}:{error:'找不到这段通话。'});}
       return json(res,404,{error:'找不到这个页面。'});
     }catch{if(!res.headersSent)json(res,500,{error:'通话暂时中断了，请稍后再试。'});else res.end();}
   });
+  const enqueue=(id,work)=>{const job=chain.catch(()=>{}).then(work);chain=job;pending.set(id,job);job.finally(()=>{if(pending.get(id)===job)pending.delete(id);}).catch(()=>{});return job;};
+  const deliver=async(message,c,signal,socket)=>{
+    if(signal.aborted||c.ended){if(message.renderState!=='ready'){message.renderState='cancelled';save();}return;}
+    if(message.renderState!=='ready'){
+      message.renderState='preparing';message.stage='english';delete message.renderError;save();
+      try{message.segments=englishSegments(await renderReply({text:spokenText(message.reply),signal}),{names:captionNames});message.spoken=message.segments.map(s=>s.en).join(' ');message.renderState='ready';message.stage='playback';save();}
+      catch{message.renderState=signal.aborted?'cancelled':'error';if(!signal.aborted)message.renderError='英文语音暂未生成，原回复已保留在记录中。';save();return;}
+    }
+    if(!signal.aborted&&!c.ended&&socket.isOpen){try{await socket.sendResponse(message.spoken);message.responseSentAt=new Date(now()).toISOString();save();}catch{message.deliveryError='playback-send-failed';save();}}
+  };
+  const closeFromProvider=(socket,reason)=>{if(sockets.get(socket.conversationId)!==socket)return;const c=store.calls.find(c=>c.conversationId===socket.conversationId);if(c&&!c.ended){c.ended=new Date(now()).toISOString();c.endReason||=reason;save();}sockets.delete(socket.conversationId);};
   const callbacks={debug:false,
     onInit(conversationId,socket){const c=active();if(!c||c.conversationId!==conversationId){socket.close();return;}const old=sockets.get(conversationId);sockets.set(conversationId,socket);old?.close();},
     onTranscript(transcript,signal,socket){
@@ -98,33 +109,24 @@ export function createVoiceService({key,file,name='通话',createToken,residentR
       let input;try{input=speechTurn(transcript,socket.conversationId);}catch{socket.close();return;}
       if(!input)return;
       const previous=c.messages.find(m=>m.id===input.id);
-      if(previous){return Promise.resolve(pending.get(input.id)).then(async()=>{if(previous.renderState==='ready'&&!signal.aborted&&!c.ended&&socket.isOpen)await socket.sendResponse(previous.spoken);});}
-      if(c.messages.length>=200){end(c);return;}
-      const message={...input,at:new Date(now()).toISOString(),state:'pending',renderState:'waiting'};c.messages.push(message);save();
-      chain=chain.catch(()=>{}).then(async()=>{
+      if(previous){return enqueue(input.id,async()=>{if(previous.state==='complete'&&previous.reply)await deliver(previous,c,signal,socket);});}
+      if(c.messages.length>=200){end(c,'turn-limit');return;}
+      const message={...input,at:new Date(now()).toISOString(),stage:'queued',state:'pending',renderState:'waiting'};c.messages.push(message);save();
+      return enqueue(input.id,async()=>{
         try{
+          message.stage='resident';message.nativeStartedAt=new Date(now()).toISOString();save();
           // Deliberately not cancelled by the speech interruption signal.
-          const raw=await residentReply(input);message.reply=raw;message.state='complete';message.renderState='preparing';save();
+          const raw=await residentReply(input);message.reply=raw;message.state='complete';message.nativeCompletedAt=new Date(now()).toISOString();message.renderState='preparing';save();
         }catch{
           message.state='uncertain';message.error='这句话的处理结果暂不确定，已保留记录，没有自动重发。';save();
-          socket.close();return;
+          c.endReason||='resident-error';socket.close();return;
         }
-        if(signal.aborted||c.ended){message.renderState='cancelled';save();return;}
-        try{
-          message.segments=englishSegments(await renderReply({text:spokenText(message.reply),signal}));
-          message.spoken=message.segments.map(s=>s.en).join(' ');message.renderState='ready';save();
-        }catch{
-          message.renderState=signal.aborted?'cancelled':'error';
-          if(!signal.aborted)message.renderError='英文语音暂未生成，原回复已保留在记录中。';save();return;
-        }
-        if(!signal.aborted&&!c.ended&&socket.isOpen){try{await socket.sendResponse(message.spoken);}catch{/* The completed native reply stays complete even if playback fails. */}}
+        await deliver(message,c,signal,socket);
       });
-      pending.set(input.id,chain);chain.finally(()=>pending.delete(input.id)).catch(()=>{});
-      return chain;
     },
-    onClose(socket){if(sockets.get(socket.conversationId)!==socket)return;const c=store.calls.find(c=>c.conversationId===socket.conversationId);if(c&&!c.ended){c.ended=new Date(now()).toISOString();save();}sockets.delete(socket.conversationId);},
-    onDisconnect(socket){callbacks.onClose(socket);},
-    onError(){/* Provider errors must not dump transcript, keys or tokens. */},
+    onClose(socket){closeFromProvider(socket,'provider-ended');},
+    onDisconnect(socket){closeFromProvider(socket,'provider-disconnected');},
+    onError(error,socket){const c=store.calls.find(c=>c.conversationId===socket?.conversationId&&!c.ended);if(c){c.lastTransportError='provider-error';save();}/* Do not log raw provider errors, transcripts or keys. */},
   };
   return {server,callbacks};
 }

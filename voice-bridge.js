@@ -65,7 +65,9 @@ export function engineSettings({ wsUrl, voice }) {
       ...Object.fromEntries(['stability','speed'].filter(k=>voice[k]!==undefined).map(k=>[k,voice[k]])),
       ...(voice.similarity_boost!==undefined?{similarityBoost:voice.similarity_boost}:{}),
       textNormalisationType:'elevenlabs'},
-    turn:{turnEagerness:'patient',speculativeTurn:false,turnTimeout:120,silenceEndCallTimeout:180},
+    // Waiting for a slow resident/translation response is not user inactivity.
+    // Keep the existing 30-minute call cap instead of ending after 3 minutes.
+    turn:{turnEagerness:'patient',speculativeTurn:false,turnTimeout:120,silenceEndCallTimeout:-1},
     conversation:{maxDurationSeconds:1800,maxDurationWarningSeconds:null,
       clientEvents:['audio','interruption','user_transcript','tentative_user_transcript','agent_response','vad_score']},
     auth:{enableAuth:true},privacy:{recordVoice:false,retentionDays:1},

@@ -8,21 +8,21 @@ import {VoiceMotion,pcm16Level} from '../web/voice-visualizer.js';
 // Exercise the real page callbacks with reordered SDK/HTTP events. No provider,
 // resident model, microphone or private history is used by this fixture.
 async function page(){
-  let clock=0,frame,callbacks,stream,sequence=1,volume=0;const elements=new Map(),styles=new Map();
+  let clock=0,frame,interval,callbacks,stream,sequence=1,volume=0;const elements=new Map(),styles=new Map();
   const element=id=>{if(!elements.has(id))elements.set(id,{textContent:'',hidden:false,disabled:false,setAttribute(){},classList:{remove(){},toggle(){}},style:{setProperty(name,value){styles.set(name,value);}}});return elements.get(id);};
   const conversation={endSession:async()=>{},getOutputVolume:()=>volume,setVolume(){},setMicMuted(){}};
-  const context={CaptionPlayback,VoiceMotion,pcm16Level,console,Response,URL,Map,Promise,EventSource:class{constructor(){stream=this;this.readyState=1;}close(){this.readyState=2;}},
+  const context={CaptionPlayback,VoiceMotion,pcm16Level,console,Response,URL,Map,Promise,Date:class extends Date{static now(){return clock;}},EventSource:class{constructor(){stream=this;this.readyState=1;}close(){this.readyState=2;}},
     Conversation:{startSession:async options=>{callbacks=options;options.onConnect();return conversation;}},
     document:{getElementById:element,body:element('body'),documentElement:element('root'),addEventListener(){}},
     location:{pathname:'/call',reload(){}},window:{addEventListener(){}},performance:{now:()=>clock},
     navigator:{mediaDevices:{getUserMedia:async()=>({getTracks:()=>[{stop(){}}]})}},
-    requestAnimationFrame:callback=>{frame=callback;},setInterval:()=>1,setTimeout:()=>1,clearTimeout(){},
+    requestAnimationFrame:callback=>{frame=callback;},setInterval:callback=>{interval=callback;return 1;},setTimeout:()=>1,clearTimeout(){},
     fetch:async url=>Response.json(url.endsWith('/state')?{csrf:'test-csrf',name:'张辰',calls:[]}:url.endsWith('/connect')?{token:'test-token',callId:'00000000-0000-0000-0000-000000000000'}:{revision:'empty',sequence:1,message:null}),
   };
   const source=fs.readFileSync(new URL('../web/voice-app.js',import.meta.url),'utf8').replace(/^import .*;\n/gm,'');
   vm.runInNewContext(source,context);await element('connect').onclick();await Promise.resolve();
   assert.equal(callbacks.workletPaths.rawAudioProcessor,'/call/raw-audio-processor.js');
-  return {callbacks,text:id=>element(id).textContent,tick:at=>{clock=at;frame();},setOutput:value=>{volume=value;},level:()=>Number(styles.get('--level')),mute:()=>element('speaker').onclick(),
+  return {callbacks,text:id=>element(id).textContent,tick:at=>{clock=at;frame();},second:()=>interval(),setOutput:value=>{volume=value;},level:()=>Number(styles.get('--level')),mute:()=>element('speaker').onclick(),
     push:(message,order=++sequence)=>stream.onmessage({data:JSON.stringify({sequence:order,revision:`${message.id}:${message.renderState}`,speed:1,message})})};
 }
 const segments=[{en:'The first line stays readable.',zh:'第一句看得清楚。'},{en:'Then this line follows naturally.',zh:'然后自然到下一句。'}];
@@ -64,4 +64,11 @@ test('captured output audio anchors a reply even when captions arrive after SDK 
   p.callbacks.onAudio(pcm.toString('base64'));p.tick(1200);p.push({id:'audio-first',text:'在吗',state:'complete',renderState:'ready',segments});
   p.tick(2500);assert.equal(p.text('spoken'),segments[0].en);p.tick(2700);assert.equal(p.text('spoken'),segments[1].en);
   p.setOutput(0);p.tick(3010);p.callbacks.onAudio(pcm.toString('base64'));p.tick(3026);assert.ok(p.level()>.02);
+});
+
+test('waiting state identifies the slow phase and disconnect explains that the utterance was retained',async()=>{
+  const p=await page();p.push({id:'waiting',text:'在吗',at:new Date(0).toISOString(),stage:'resident',state:'pending',renderState:'waiting',segments:[]});
+  p.tick(30000);p.second();assert.match(p.text('status'),/正在等张辰回复.*30 秒/);
+  p.push({id:'waiting',text:'在吗',at:new Date(0).toISOString(),stage:'english',state:'complete',renderState:'preparing',segments:[]});assert.match(p.text('status'),/准备英文语音/);
+  p.callbacks.onDisconnect({reason:'error'});assert.equal(p.text('spoken'),'Connection ended.');assert.match(p.text('subtitle'),/发言已保留/);
 });

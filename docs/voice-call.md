@@ -51,6 +51,29 @@ The original voice configuration is read before each call; provider-supported
 voice ID, model, speed, stability and similarity fields follow it. The original
 chat voice configuration itself is never updated.
 
+Set the same private `captionNames` glossary in the voice config and the
+translation worker config: an array of `{en, zh, aliases?}` entries. The worker
+uses the English/Chinese mapping as translation guidance, and the voice service
+deterministically restores configured romanized aliases in Chinese subtitles.
+Only the subtitle is normalized; English speech and the resident's original
+reply are preserved. Unknown names are not guessed or globally rewritten.
+
+Provider retries can abort an older playback signal while the resident turn
+continues. Recovery jobs are serialized: a repeated transcript reuses the
+completed resident reply and only re-renders its presentation if needed. It
+never re-submits the user's utterance to the resident. Uncertain native turns
+still cannot automatically retry. Private call records retain phase timestamps,
+response submission time, classified end reasons and delivery errors; raw
+provider errors are never logged. The page distinguishes model waiting from
+English preparation and shows elapsed waiting time.
+
+Silence-based automatic hangup is disabled so the existing three-minute silence
+timer cannot terminate a slow reply; the original 30-minute call cap, owner
+authentication and concurrency limits remain. Provider cascade timeouts are
+separate and still require live termination metadata to diagnose an individual
+disconnect. Page hiding/unloading continues to end a call and is now recorded
+as a distinct client reason.
+
 Microphone audio is handled by ElevenLabs. Provider audio recording is disabled,
 with call transcript retention set to one day; the original resident history and
 local call text are governed separately. Calls end when the page is hidden.

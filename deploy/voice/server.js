@@ -10,11 +10,12 @@ if(!config.engineId||!config.residentStateFile||!config.wsUrl||!config.translati
 const client=new ElevenLabsClient({apiKey:config.elevenlabsKey});
 const engine=await client.speechEngine.get(config.engineId);
 const residentReply=createResidentVoiceAdapter({upstream:config.upstream,key:config.shimKey,stateFile:config.residentStateFile});
-const {server,callbacks}=createVoiceService({key:config.shimKey,name:config.name,file:process.env.CALL_HISTORY_FILE||'/data/voice-calls.json',residentReply,
+const {server,callbacks}=createVoiceService({key:config.shimKey,name:config.name,captionNames:config.captionNames||[],file:process.env.CALL_HISTORY_FILE||'/data/voice-calls.json',residentReply,
   renderReply:args=>renderEnglish({...args,url:config.translationUrl,key:config.translationKey}),
   async createToken(){
     const voice=await currentVoice({upstream:config.upstream,key:config.shimKey});
-    await client.speechEngine.update(config.engineId,{tts:engineSettings({wsUrl:config.wsUrl,voice}).tts});
+    const settings=engineSettings({wsUrl:config.wsUrl,voice});
+    await client.speechEngine.update(config.engineId,{tts:settings.tts,turn:settings.turn,cascadeTimeoutSeconds:settings.cascadeTimeoutSeconds});
     const token=await client.conversationalAi.conversations.getWebrtcToken({agentId:config.engineId});
     return {...token,speed:voice.speed||1};
   },
