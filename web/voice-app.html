@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#faf8f6"><title>语音通话</title><link rel="stylesheet" href="/call/app.css"><script src="/call/app.js" defer></script></head>
+<body>
+<main class="call-screen" aria-describedby="connection">
+  <nav class="topbar"><a class="icon" href="/home" aria-label="返回"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 4-8 8 8 8"/></svg></a><button class="icon" id="history" aria-label="转写与通话记录"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.8"/><path d="m16 16 5 5"/></svg></button></nav>
+  <header><h1 id="name">张辰</h1><p id="connection" class="sr-only">英文语音，中文字幕。接通后直接说话。</p></header>
+  <div class="orb-stage" aria-hidden="true"><div class="orb"><i></i><i></i><i></i><div class="orb-core"></div></div></div>
+  <section class="captions" aria-live="polite" aria-atomic="true"><p class="spoken" id="spoken">I'm here.</p><p class="subtitle" id="subtitle">我在。</p></section>
+  <div class="call-bottom"><time id="timer">00:00</time>
+    <div class="controls" id="controls">
+      <button class="round microphone" id="microphone" aria-label="暂停麦克风" aria-pressed="false" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M8 22h8"/></svg><span class="sr-only">麦克风</span></button>
+      <button class="round phone connect" id="connect" aria-label="开始语音通话"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13c5-5 13-5 18 0l-2 4-4-2v-3H9v3l-4 2Z"/></svg><span class="sr-only" id="connect-label">开始语音通话</span></button>
+      <button class="round phone hangup" id="hangup" aria-label="挂断" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13c5-5 13-5 18 0l-2 4-4-2v-3H9v3l-4 2Z"/></svg><span class="sr-only">挂断</span></button>
+      <button class="round" id="speaker" aria-label="关闭声音" aria-pressed="false" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h4l5-4v14l-5-4H4ZM17 8q5 4 0 8M19 5q8 7 0 14"/></svg><span class="sr-only">声音</span></button>
+    </div>
+    <p class="status" id="status" role="status">轻点中间按钮，开始通话。</p>
+  </div>
+</main>
+<dialog id="records"><header><h2>通话记录</h2><button id="close-records" class="icon" aria-label="关闭通话记录">×</button></header><section class="current-transcript" aria-label="实时语音转写"><span>你刚刚说</span><p id="transcript">接通后，你说的话会显示在这里。</p></section><div id="record-list"></div><article id="record-detail"></article></dialog>
+</body></html>

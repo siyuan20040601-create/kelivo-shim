@@ -1,0 +1,60 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {englishSegments,renderEnglish} from '../voice-english.js';
+import {CaptionTimeline,CaptionPlayback,groupCaptionSegments} from '../web/voice-captions.js';
+
+test('English-only spoken text is validated independently of Chinese subtitles',()=>{
+  assert.deepEqual(englishSegments({segments:[{en:' I am here. ',zh:' 我在。 '}]}),[{en:'I am here.',zh:'我在。'}]);
+  for(const segments of [[{en:'我在。',zh:'我在。'}],[{en:'',zh:'我在。'}],[],[{en:'Hello.',zh:''}]])assert.throws(()=>englishSegments(segments));
+});
+test('presentation renderer sends only dialogue to the private worker, not a resident prompt',async()=>{
+  let request;
+  const value=await renderEnglish({text:'我在听。',url:'http://isolated-renderer:3461',key:'private-render-key',fetcher:async(url,options)=>{request={url:String(url),options};return Response.json({segments:[{en:'I am listening.',zh:'我在听。'}]});}});
+  assert.equal(request.url,'http://isolated-renderer:3461/render');assert.deepEqual(JSON.parse(request.options.body),{text:'我在听。'});assert.equal(value[0].en,'I am listening.');
+  await assert.rejects(renderEnglish({text:'我在。',url:'http://isolated-renderer',fetcher:async()=>Response.json({segments:[{en:'我在。',zh:'我在。'}]})}),/Invalid bilingual/);
+});
+test('short caption cues use per-chunk character timings and fall back to a reading clock',()=>{
+  const segments=[{en:'Hello.',zh:'你好。'},{en:'I am here.',zh:'我在。'}],t=new CaptionTimeline(segments);
+  assert.equal(t.at(0),segments[0]);assert.equal(t.at(5000),segments[1]);
+  const a={chars:[...'Hello. '],char_start_times_ms:[0,100,200,300,400,500,600],char_durations_ms:Array(7).fill(100)};
+  const b={chars:[...'I am here.'],char_start_times_ms:[0,100,200,300,400,500,600,700,800,900],char_durations_ms:Array(10).fill(100)};
+  t.addAlignment(a);t.addAlignment(b);assert.equal(t.at(650),segments[0]);assert.equal(t.at(750),segments[1]);
+  const next=new CaptionTimeline([{en:'Next.',zh:'下一句。'}]);assert.equal(next.at(0).en,'Next.');
+});
+
+test('tiny fragments are grouped without changing the spoken English or original segment data',()=>{
+  const raw=[{en:"But An'an,",zh:'但是安安，'},{en:"I'm being serious.",zh:'我是认真的。'},{en:'Stay with me for a moment.',zh:'陪我待一会。'}];
+  const saved=JSON.stringify(raw),cues=groupCaptionSegments(raw);
+  assert.equal(cues[0].en,"But An'an, I'm being serious.");assert.equal(cues[0].zh,'但是安安，我是认真的。');
+  assert.equal(cues.map(s=>s.en).join(' '),raw.map(s=>s.en).join(' '));assert.equal(JSON.stringify(raw),saved);assert.equal(cues.length,2);
+});
+
+const readable=[{en:'The first line stays readable.',zh:'第一句看得清楚。'},{en:'Then this line follows naturally.',zh:'然后自然到下一句。'},{en:'I am still right here.',zh:'我还在这里。'}];
+test('late captions begin at the first grouped cue and keep the final cue',()=>{
+  const segments=readable;
+  const p=new CaptionPlayback(segments,1,10000);
+  // The short audio has already returned to listening: no start callback.
+  assert.deepEqual(p.cue(10000),segments[0]);assert.deepEqual(p.cue(11950),segments[0]);
+  assert.deepEqual(p.cue(12300),segments[1]);assert.deepEqual(p.cue(13000),segments[1]);
+  assert.deepEqual(p.cue(14100),segments[2]);assert.deepEqual(p.cue(100000),segments[2]);
+});
+
+test('chunk transitions and late alignment cannot rewind captions or flash through skipped cues',()=>{
+  const segments=readable;
+  const p=new CaptionPlayback(segments,1,0);p.start(0);
+  assert.deepEqual(p.cue(2000),segments[1]);p.start(2100);p.start(2200);
+  assert.deepEqual(p.cue(3000),segments[1]);assert.deepEqual(p.cue(4000),segments[2]);
+  const delayed=new CaptionPlayback(segments,1,0);delayed.start(0);
+  assert.deepEqual(delayed.cue(20000),segments[1]);assert.deepEqual(delayed.cue(20001),segments[1]);
+  assert.deepEqual(delayed.cue(21000),segments[2]);
+  p.interrupt();assert.deepEqual(p.cue(30000),segments[2]);
+});
+
+test('real audio boundaries advance cues without a cumulative 2.4 second delay',()=>{
+  const p=new CaptionPlayback(readable,1,0);p.start(0);p.audioStart(200);
+  const first=[...readable[0].en+' '],span=1700/first.length;
+  p.addAlignment({chars:first,char_start_times_ms:first.map((_,i)=>i*span),char_durations_ms:first.map(()=>span)});
+  p.addAlignment({chars:[...readable[1].en],char_start_times_ms:[...readable[1].en].map((_,i)=>i*40)});
+  assert.deepEqual(p.cue(1700),readable[0]);assert.deepEqual(p.cue(1800),readable[1]);
+  p.audioStart(2000);assert.equal(p.startedAt,200);
+});
