@@ -2,7 +2,7 @@ FROM node:22-alpine AS build
 WORKDIR /app/deploy/voice
 COPY deploy/voice/package.json deploy/voice/package-lock.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund
-COPY web/voice-app.js web/voice-captions.js /app/web/
+COPY web/voice-app.js web/voice-captions.js web/voice-visualizer.js /app/web/
 RUN npm run build
 
 FROM node:22-alpine

@@ -71,6 +71,15 @@ test('owner login and CSRF gate room tokens; reading pages and history makes no 
   }finally{await s.close();}
 });
 
+test('pinned audio worklet is served from self without relaxing the page script policy',async()=>{
+  const s=await setup();try{
+    const r=await s.req('/raw-audio-processor.js');assert.equal(r.status,200);assert.match(r.headers.get('content-type'),/javascript/);
+    const code=await r.text();assert.equal(code,fs.readFileSync(new URL('../deploy/voice/node_modules/@elevenlabs/client/worklets/rawAudioProcessor.js',import.meta.url),'utf8'));
+    assert.match(code,/registerProcessor\("rawAudioProcessor@/);assert.match(r.headers.get('content-security-policy'),/script-src 'self';/);
+    assert.equal(s.tokens(),0);
+  }finally{await s.close();}
+});
+
 test('native login form policy preserves same-origin posts; null, missing and foreign origins stay blocked',async()=>{
   const s=await setup();try{
     const origin='http://127.0.0.1:'+s.server.address().port;

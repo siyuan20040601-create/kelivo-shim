@@ -82,13 +82,22 @@ Live speech transcription is in the records panel rather than a card over the
 call screen. Authenticated `/call/api/live/:id/events` pushes prepared captions
 before submitting text for audio; `/call/api/live/:id` is the polling fallback.
 Sequence numbers reject stale polling responses. The first cue is shown as soon
-as it arrives, including after a short audio reply has already ended. Audio
-chunk/listening transitions do not reset the reading clock. Each cue stays for
-at least 2.4 seconds (longer for longer text), no cues are skipped after delayed
-delivery, and the last cue stays until the next prepared reply or hangup.
-Provider character alignment is used when available. WebRTC has no exact
-chunk-playback callback, so timing otherwise uses an estimated reading clock;
-the minimum reading time can intentionally outlast fast speech.
+as it arrives, including after a short audio reply has already ended. Tiny
+fragments are joined into bounded bilingual sense groups without changing the
+English sent for speech. Output audio anchors the clock, provider alignment is
+preferred, and a small caption lead replaces the accumulating 2.4-second hold.
+A brief anti-flash guard remains; the last cue stays until the next prepared
+reply or hangup. Audio chunk/listening transitions never rewind the clock.
+WebRTC has no exact chunk-playback callback, so alignment plus output capture
+improves synchronization but the reading-clock fallback is still estimated.
+
+The centre orb follows smoothed output volume, including a PCM fallback; it
+does not depend on the SDK's occasionally lagging speaking/listening flag.
+The pinned SDK worklet is served at `/call/raw-audio-processor.js` and passed
+via `workletPaths`, so the analyser loads under `script-src 'self'` without
+allowing blob/data scripts. Captured output samples are analysed only in memory,
+never recorded, stored or sent anywhere. Muting/hangup settles the orb and
+reduced-motion preferences are respected. The original colour palette is kept.
 
 `node --test test/voice-engine.test.js` checks owner token gating, preserving the
 current system exactly, no added instructions/history replay, idempotency, token

@@ -36,6 +36,9 @@ export function createVoiceService({key,file,name='通话',createToken,residentR
         if(!origin||origin.host!==req.headers.host||req.headers['sec-fetch-site']==='cross-site')return json(res,403,{error:'请从通话页面操作。'});
       }
       if(route==='/health'&&req.method==='GET')return json(res,200,{ok:true,transport:'speech-engine',busy:!!active()});
+      // Serve the pinned SDK's exact worklet under script-src 'self'; its
+      // default blob/data loader is blocked by our intentionally strict CSP.
+      if(route==='/call/raw-audio-processor.js'&&req.method==='GET'){res.setHeader('Content-Type','text/javascript; charset=utf-8');return res.end(fs.readFileSync(new URL('./deploy/voice/node_modules/@elevenlabs/client/worklets/rawAudioProcessor.js',import.meta.url)));}
       const assets={'/call/app.css':['voice-app.css','text/css'],'/call/app.js':['voice-app.bundle.js','text/javascript']};
       if(assets[route]&&req.method==='GET'){const [f,t]=assets[route];res.setHeader('Content-Type',t+'; charset=utf-8');return res.end(fs.readFileSync(new URL('./web/'+f,import.meta.url)));}
       if(route==='/call/preview'&&req.method==='GET'){res.setHeader('Content-Type','text/html; charset=utf-8');return res.end(fs.readFileSync(new URL('./web/voice-app.html',import.meta.url)));}

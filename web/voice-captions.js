@@ -1,3 +1,15 @@
+// Combine tiny translated fragments instead of imposing a long pause on each.
+// The joined English is unchanged, so provider character offsets still match.
+const wordCount=text=>(text.match(/[\w’'-]+/g)||[]).length;
+export function groupCaptionSegments(segments){
+  const cues=[];
+  for(const segment of segments){const last=cues.at(-1);
+    if(last&&wordCount(last.en)<5&&last.en.length+segment.en.length+1<=96&&last.zh.length+segment.zh.length<=40){last.en+=' '+segment.en;last.zh+=segment.zh;}
+    else cues.push({...segment});
+  }
+  return cues;
+}
+
 // Short bilingual cues, using provider character timings when available.
 // WebRTC does not expose an exact audio-chunk playback callback; the fallback
 // reading clock is an estimate, anchored to the SDK's speaking transition.
@@ -5,7 +17,7 @@ export class CaptionTimeline {
   constructor(segments,speed=1){
     this.segments=segments;this.starts=[];this.fallback=[];this.aligned=new Map();this.offset=0;this.cursor=0;this.text='';
     let time=0;
-    for(const s of segments){this.starts.push(this.text.length);this.fallback.push(time);this.text+=s.en+' ';time+=Math.max(1000,(s.en.match(/[\w’'-]+/g)||[]).length/(2.5*speed)*1000+200);}
+    for(const s of segments){this.starts.push(this.text.length);this.fallback.push(time);this.text+=s.en+' ';time+=Math.max(900,wordCount(s.en)/(3*speed)*1000+Math.min(240,(s.en.match(/[,.!?;:]/g)||[]).length*60));}
   }
   addAlignment(a){
     if(!Array.isArray(a?.chars)||!a.chars.length||!Array.isArray(a.char_start_times_ms))return;
@@ -24,19 +36,22 @@ export class CaptionTimeline {
 // a cue just because the SDK has returned to listening between chunks.
 export class CaptionPlayback {
   constructor(segments,speed=1,receivedAt=0){
-    this.timeline=new CaptionTimeline(segments,speed);this.index=0;
-    this.shownAt=receivedAt;this.startedAt=null;this.fallbackAt=receivedAt+1000;this.stopped=false;
+    this.timeline=new CaptionTimeline(groupCaptionSegments(segments),speed);this.index=0;
+    this.shownAt=receivedAt;this.startedAt=null;this.fallbackAt=receivedAt+350;this.stopped=false;this.hasAudioStart=false;
   }
   start(at){if(this.startedAt===null&&!this.stopped)this.startedAt=Math.max(at,this.shownAt);}
+  audioStart(at){if(!this.hasAudioStart&&!this.stopped){this.startedAt=at;this.hasAudioStart=true;}}
   interrupt(){this.stopped=true;}
   addAlignment(value){this.timeline.addAlignment(value);}
   cue(at){
     const current=this.timeline.segments[this.index];
-    const words=(current.en.match(/[\w’'-]+/g)||[]).length;
+    const words=wordCount(current.en);
     const han=(current.zh.match(/\p{Script=Han}/gu)||[]).length;
-    const dwell=Math.max(2400,words*230,han*90+500);
+    // A brief anti-flash guard, not an extra per-cue reading delay. Meaningful
+    // grouped captions follow audio boundaries without accumulating lag.
+    const dwell=Math.min(1600,Math.max(900,words*130,han*60));
     if(!this.stopped&&at-this.shownAt>=dwell&&
-      this.timeline.indexAt(at-(this.startedAt??this.fallbackAt))>this.index){
+      this.timeline.indexAt(at-(this.startedAt??this.fallbackAt)+120)>this.index){
       this.index++;this.shownAt=at;
     }
     return this.timeline.segments[this.index]||null;
