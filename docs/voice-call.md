@@ -27,6 +27,12 @@ require owner login, same-origin POST and CSRF, and are rate limited. An upstrea
 conversation ID must also match a token issued by this service before it can
 reach the resident model. API keys never reach the browser.
 
+Keep `Referrer-Policy: same-origin` on the native login form. `no-referrer`
+makes navigate-mode POST requests send `Origin: null`, which correctly fails
+the same-origin guard and prevents legitimate browser login. Do not fix that
+by allowing null or missing origins. Same-origin retains local form origins
+while withholding referrers from other sites.
+
 `voice-bridge.js` submits only the user's latest actual speech transcript. It
 copies the current resident `context.system` verbatim and never adds formatting,
 language, personality, test or memory instructions. The provider's full history

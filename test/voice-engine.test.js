@@ -71,6 +71,22 @@ test('owner login and CSRF gate room tokens; reading pages and history makes no 
   }finally{await s.close();}
 });
 
+test('native login form policy preserves same-origin posts; null, missing and foreign origins stay blocked',async()=>{
+  const s=await setup();try{
+    const origin='http://127.0.0.1:'+s.server.address().port;
+    const door=await s.req('');
+    assert.equal(door.headers.get('referrer-policy'),'same-origin');
+    assert.match(await door.text(),/<form method="post" action="\/call\/login">/);
+    const submit=originHeader=>fetch(origin+'/call/login',{method:'POST',redirect:'manual',
+      headers:{'Content-Type':'application/x-www-form-urlencoded',...(originHeader===undefined?{}:{Origin:originHeader})},
+      body:new URLSearchParams({key:'existing-key'})});
+    for(const invalid of [undefined,'null','https://foreign.example'])assert.equal((await submit(invalid)).status,403);
+    const accepted=await submit(origin);assert.equal(accepted.status,303);assert.equal(accepted.headers.get('location'),'/call');
+    assert.match(accepted.headers.get('set-cookie'),/HttpOnly; Secure; SameSite=Strict/);
+    assert.equal(s.tokens(),0);
+  }finally{await s.close();}
+});
+
 test('only server-issued conversation IDs reach the resident; duplicate provider events run once',async()=>{
   let calls=0;const s=await setup(async({text})=>{calls++;return '回答：'+text;});
   try{

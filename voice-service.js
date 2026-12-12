@@ -20,7 +20,10 @@ export function createVoiceService({key,file,name='通话',createToken,residentR
   const body=async req=>{let size=0,parts=[];for await(const p of req){size+=p.length;if(size>8000)throw new Error('body too large');parts.push(p);}const s=Buffer.concat(parts).toString();return req.headers['content-type']?.includes('application/json')?JSON.parse(s||'{}'):Object.fromEntries(new URLSearchParams(s));};
   const login=message=>`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>语音通话</title><link rel="stylesheet" href="/call/app.css"><body class="door"><main class="login"><span class="eyebrow">A LITTLE CLOSER</span><h1>听见彼此</h1><p>${esc(message||'输入原聊天服务的主密钥，进入语音通话。')}</p><form method="post" action="/call/login"><label for="key">主密钥</label><input id="key" name="key" type="password" autocomplete="current-password" required><button class="primary">进入通话</button></form><small>接通后可以直接说话，页面会显示识别文字。</small></main></body></html>`;
   const server=http.createServer(async(req,res)=>{
-    Object.entries({'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer',
+    // Native form POSTs derive Origin from this policy. `no-referrer` makes
+    // Origin null even for our own login form, conflicting with the POST guard.
+    // same-origin retains that header locally and sends no cross-origin referrer.
+    Object.entries({'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Referrer-Policy':'same-origin',
       'Permissions-Policy':'microphone=(self), camera=()',
       'Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' https://api.elevenlabs.io wss://api.elevenlabs.io https://*.livekit.cloud wss://*.livekit.cloud https://*.elevenlabs.io wss://*.elevenlabs.io; media-src 'self' blob:; img-src 'self' data:; worker-src blob:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"}).forEach(([k,v])=>res.setHeader(k,v));
     try{
