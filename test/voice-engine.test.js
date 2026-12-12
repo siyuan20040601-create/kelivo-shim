@@ -147,3 +147,22 @@ test('failed English rendering never speaks the Chinese reply or changes its com
     const saved=JSON.parse(fs.readFileSync(s.file)).calls[0].messages[0];assert.equal(saved.reply,'原来的中文回复。');assert.equal(saved.state,'complete');
   }finally{await s.close();}
 });
+
+test('authenticated subtitle stream publishes ready captions before audio submission and closes on hangup', {timeout:5000},async()=>{
+  let calls=0,reader;
+  const s=await setup(async()=>{calls++;return '我在这里。';},async()=>[{en:'I am here.',zh:'我在这里。'}]);
+  try{
+    assert.equal((await s.req('/api/live/00000000-0000-0000-0000-000000000000/events')).status,401);
+    await s.login();const c=await s.connect(),response=await s.req('/api/live/'+c.callId+'/events');
+    assert.match(response.headers.get('content-type'),/text\/event-stream/);assert.equal(response.headers.get('cache-control'),'no-store');
+    reader=response.body.getReader();let buffer='';const decoder=new TextDecoder();
+    const next=async()=>{for(;;){const at=buffer.indexOf('\n\n');if(at>=0){const frame=buffer.slice(0,at);buffer=buffer.slice(at+2);if(frame.startsWith('data: '))return JSON.parse(frame.slice(6));continue;}const chunk=await reader.read();if(chunk.done)return null;buffer+=decoder.decode(chunk.value,{stream:true});}};
+    assert.equal((await next()).message,null);assert.equal(calls,0);
+    const ready=(async()=>{for(;;){const value=await next();assert.ok(value);if(value.message?.renderState==='ready')return value;}})();
+    const socket=s.socket('conv-1');s.callbacks.onInit('conv-1',socket);
+    socket.sendResponse=async text=>{const value=await ready;assert.equal(value.message.segments[0].zh,'我在这里。');assert.equal(value.message.segments[0].en,text);socket.sent.push(text);};
+    await s.callbacks.onTranscript([{role:'user',content:'你在吗？'}],new AbortController().signal,socket);
+    assert.equal(calls,1);assert.deepEqual(socket.sent,['I am here.']);
+    await s.req('/api/end',{callId:c.callId});assert.equal((await next()).ended,true);assert.equal(await next(),null);
+  }finally{await reader?.cancel().catch(()=>{});await s.close();}
+});

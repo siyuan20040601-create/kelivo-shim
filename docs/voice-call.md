@@ -79,10 +79,16 @@ resident reply. The worker must fail closed on invalid bilingual output.
 The interface follows the supplied call reference: generous space, a soft
 amber orb, small English/Chinese sentence cues, timer and three icon controls.
 Live speech transcription is in the records panel rather than a card over the
-call screen. Authenticated `/call/api/live/:id` supplies presentation metadata;
-unchanged revisions avoid re-sending the entire caption set. Provider character
-alignment is used when available. WebRTC has no exact chunk-playback callback,
-so caption timing otherwise uses an estimated reading clock from speaking mode.
+call screen. Authenticated `/call/api/live/:id/events` pushes prepared captions
+before submitting text for audio; `/call/api/live/:id` is the polling fallback.
+Sequence numbers reject stale polling responses. The first cue is shown as soon
+as it arrives, including after a short audio reply has already ended. Audio
+chunk/listening transitions do not reset the reading clock. Each cue stays for
+at least 2.4 seconds (longer for longer text), no cues are skipped after delayed
+delivery, and the last cue stays until the next prepared reply or hangup.
+Provider character alignment is used when available. WebRTC has no exact
+chunk-playback callback, so timing otherwise uses an estimated reading clock;
+the minimum reading time can intentionally outlast fast speech.
 
 `node --test test/voice-engine.test.js` checks owner token gating, preserving the
 current system exactly, no added instructions/history replay, idempotency, token

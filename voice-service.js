@@ -10,11 +10,13 @@ const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'
 
 export function createVoiceService({key,file,name='通话',createToken,residentReply,renderReply,now=Date.now}) {
   if (!key || !file || !createToken || !residentReply || !renderReply) throw new Error('Voice service configuration incomplete');
-  const sessions=new Map(),sockets=new Map(),pending=new Map();let failures=[],issuing=false,chain=Promise.resolve();
+  const sessions=new Map(),sockets=new Map(),pending=new Map(),captionStreams=new Map();let failures=[],issuing=false,chain=Promise.resolve(),liveSequence=0;
   let store=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):{version:1,calls:[]};
   if(store.version!==1||!Array.isArray(store.calls))throw new Error('Refusing to replace invalid voice history');
   for(const c of store.calls){c.ended||=new Date(now()).toISOString();for(const m of c.messages)if(m.state==='pending')m.state='uncertain';}
-  const save=()=>atomicWrite(file,JSON.stringify(store)+'\n');save();
+  const liveState=c=>{const m=c.messages.at(-1);return {revision:`${m?`${m.id}:${m.state}:${m.renderState}`:'empty'}:${c.ended||''}`,sequence:liveSequence,speed:c.speed||1,ended:!!c.ended,message:m?{id:m.id,text:m.text,state:m.state,renderState:m.renderState,segments:m.segments||[],error:m.renderError||m.error||null}:null};};
+  const publish=c=>{const streams=captionStreams.get(c.id);if(!streams)return;const value=liveState(c);for(const stream of streams){if(stream.revision!==value.revision&&!stream.res.destroyed){stream.res.write('data: '+JSON.stringify(value)+'\n\n');stream.revision=value.revision;}if(c.ended)stream.res.end();}};
+  const save=()=>{atomicWrite(file,JSON.stringify(store)+'\n');liveSequence++;for(const c of store.calls)publish(c);};save();
   const active=()=>store.calls.find(c=>!c.ended&&now()-Date.parse(c.started)<31*60000);
   const end=c=>{if(c){c.ended||=new Date(now()).toISOString();sockets.get(c.conversationId)?.close();sockets.delete(c.conversationId);save();}};
   const json=(res,status,data)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8'});res.end(JSON.stringify(data));};
@@ -62,12 +64,23 @@ export function createVoiceService({key,file,name='通话',createToken,residentR
         }catch{return json(res,502,{error:'语音服务暂时未接通，请稍后再试。'});}finally{issuing=false;}
       }
       if(route==='/call/api/end'&&req.method==='POST'){const b=await body(req);end(store.calls.find(c=>c.id===b.callId));return json(res,200,{ok:true});}
+      const stream=route.match(/^\/call\/api\/live\/([a-f0-9-]{36})\/events$/i);
+      if(stream&&req.method==='GET'){
+        const c=store.calls.find(c=>c.id===stream[1]);if(!c)return json(res,404,{error:'找不到这段通话。'});
+        let streams=captionStreams.get(c.id);if(!streams){streams=new Set();captionStreams.set(c.id,streams);}
+        if(streams.size>=4)return json(res,429,{error:'字幕连接过多，请关闭重复页面。'});
+        res.writeHead(200,{'Content-Type':'text/event-stream; charset=utf-8','X-Accel-Buffering':'no'});res.flushHeaders();res.write('retry: 1000\n\n');
+        const subscriber={res,revision:null};streams.add(subscriber);publish(c);
+        const heartbeat=setInterval(()=>{if(!res.destroyed)res.write(': keepalive\n\n');},20000);heartbeat.unref();
+        res.once('close',()=>{clearInterval(heartbeat);streams.delete(subscriber);if(!streams.size)captionStreams.delete(c.id);});
+        return;
+      }
       const live=route.match(/^\/call\/api\/live\/([a-f0-9-]{36})$/i);
       if(live&&req.method==='GET'){
         const c=store.calls.find(c=>c.id===live[1]);if(!c)return json(res,404,{error:'找不到这段通话。'});
-        const m=c.messages.at(-1),revision=m?`${m.id}:${m.state}:${m.renderState}`:'empty';
-        if(requestUrl.searchParams.get('since')===revision)return json(res,200,{unchanged:true});
-        return json(res,200,{revision,speed:c.speed||1,message:m?{id:m.id,text:m.text,state:m.state,renderState:m.renderState,segments:m.segments||[],error:m.renderError||m.error||null}:null});
+        const value=liveState(c);
+        if(requestUrl.searchParams.get('since')===value.revision)return json(res,200,{unchanged:true});
+        return json(res,200,value);
       }
       const m=route.match(/^\/call\/api\/calls\/([a-f0-9-]{36})$/i);
       if(m&&req.method==='GET'){const c=store.calls.find(c=>c.id===m[1]);return json(res,c?200:404,c?{id:c.id,started:c.started,ended:c.ended,messages:c.messages}:{error:'找不到这段通话。'});}

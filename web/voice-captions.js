@@ -15,5 +15,30 @@ export class CaptionTimeline {
     }
     const n=a.chars.length-1;this.offset+=Number(a.char_start_times_ms[n]||0)+Number(a.char_durations_ms?.[n]||0);this.cursor=start+a.chars.length;
   }
-  at(elapsed){let index=0;for(let i=1;i<this.segments.length;i++){if((this.aligned.get(i)??this.fallback[i])>elapsed)break;index=i;}return this.segments[index]||null;}
+  indexAt(elapsed){let index=0;for(let i=1;i<this.segments.length;i++){if((this.aligned.get(i)??this.fallback[i])>elapsed)break;index=i;}return index;}
+  at(elapsed){return this.segments[this.indexAt(elapsed)]||null;}
+}
+
+// Caption delivery and audio mode changes may arrive in either order. Never
+// skip the first cue when metadata is late, rewind on an audio chunk, or clear
+// a cue just because the SDK has returned to listening between chunks.
+export class CaptionPlayback {
+  constructor(segments,speed=1,receivedAt=0){
+    this.timeline=new CaptionTimeline(segments,speed);this.index=0;
+    this.shownAt=receivedAt;this.startedAt=null;this.fallbackAt=receivedAt+1000;this.stopped=false;
+  }
+  start(at){if(this.startedAt===null&&!this.stopped)this.startedAt=Math.max(at,this.shownAt);}
+  interrupt(){this.stopped=true;}
+  addAlignment(value){this.timeline.addAlignment(value);}
+  cue(at){
+    const current=this.timeline.segments[this.index];
+    const words=(current.en.match(/[\w’'-]+/g)||[]).length;
+    const han=(current.zh.match(/\p{Script=Han}/gu)||[]).length;
+    const dwell=Math.max(2400,words*230,han*90+500);
+    if(!this.stopped&&at-this.shownAt>=dwell&&
+      this.timeline.indexAt(at-(this.startedAt??this.fallbackAt))>this.index){
+      this.index++;this.shownAt=at;
+    }
+    return this.timeline.segments[this.index]||null;
+  }
 }
