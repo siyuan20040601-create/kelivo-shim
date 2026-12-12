@@ -55,6 +55,10 @@ import { ThresholdState, DEFAULT_THRESHOLD_FILE } from "./window-threshold-state
 import { mountWindowAdmin } from "./window-admin.js";
 import { mountSessionAdmin } from "./session-admin.js";
 import { CedarGameWatcher, gamePrompt } from "./cedar-game-watch.js";
+import { WhereStore, DEFAULT_WHERE_FILE } from "./where-store.js";
+import { createWhereTelegram } from "./where-telegram.js";
+import { whereMcpConfig, mountWhereMcp } from "./where-mcp.js";
+import { mountWhereApp, whereAppUrl } from "./where-app.js";
 
 // ⚠️ 必须在任何网络请求之前执行(2026-08-19 事故)
 // 这台容器**没有 IPv6 出口**(直连 telegram 的 v6 地址返回 ENETUNREACH),而解析结果里
@@ -93,6 +97,11 @@ const effortFor = (model) => {
 };
 const CLAUDE_BIN = process.env.CLAUDE_BIN || "claude";
 const MCP_CONFIG = process.env.MCP_CONFIG || ".mcp.json";
+const WHERE_OWNER_ID = Number(process.env.OWNER_TELEGRAM_USER_ID || 0);
+const WHERE_ON = process.env.WHERE_ENABLED !== "0" && Number.isSafeInteger(WHERE_OWNER_ID) && WHERE_OWNER_ID > 0 && !!(process.env.TG_BOT_TOKEN && SHIM_KEY);
+const WHERE_MCP_TOKEN = WHERE_ON ? randomUUID() : "";
+const WHERE_TIMEZONE = process.env.WHERE_TIMEZONE || process.env.TZ || "UTC";
+const WHERE_ICON = process.env.WHERE_ICON || "✦";
 const STICKER_TOOLS_ON = !!(process.env.TG_BOT_TOKEN && SHIM_KEY) && process.env.STICKER_TOOLS !== "0";
 const FORWARD_THINKING = process.env.FORWARD_THINKING !== "0";
 const AI_NAME = process.env.AI_NAME || "TA"; // 你的 AI 的名字(Bark 推送标题、模型显示名)
@@ -145,8 +154,9 @@ const ALLOWED0 = process.env.ALLOWED_TOOLS ||
 // look 启用时自动放进 allowedTools:别让「加了工具却在权限层被拦」成为一个坑。
 const ALLOWED_LOOK = STATUS_ON && !ALLOWED0.split(",").some((t) => t.trim() === "mcp__look")
   ? ALLOWED0 + ",mcp__look" : ALLOWED0;
-const ALLOWED = STICKER_TOOLS_ON && !ALLOWED_LOOK.split(",").some(t => t.trim() === "mcp__stickers")
+const ALLOWED_STICKERS = STICKER_TOOLS_ON && !ALLOWED_LOOK.split(",").some(t => t.trim() === "mcp__stickers")
   ? ALLOWED_LOOK + ",mcp__stickers" : ALLOWED_LOOK;
+const ALLOWED = WHERE_ON ? ALLOWED_STICKERS + ",mcp__where__where_is_anan" : ALLOWED_STICKERS;
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 const sessionReason = (e) => e.code ? "session_io_" + e.code
@@ -575,7 +585,7 @@ function spawnClaude(kelivoSystem, model) {
     "--effort", effortFor(spawnedModel),
     "--thinking-display", "summarized",
     ...prompt.args,
-    "--mcp-config", stickerRuntimeMcpConfig(),
+    "--mcp-config", modelMcpConfig(),
     "--strict-mcp-config",
     "--permission-mode", "dontAsk",
     "--allowedTools", ALLOWED,
@@ -1045,6 +1055,7 @@ app.get("/debug", (_q, r) => r.json({
   report: { on: REPORT_ON, count: activity.length },
   // 健康数据中转:on=false 表示没配 AW_KEY = 这个口子整个关着(2026-09-05 起默认如此)
   aw: { on: AW_ON, count: awData.length },
+  where: { on: WHERE_ON }, // No location, dates, IDs or card text in public debug.
   status: { on: STATUS_ON },   // 便签:只报开没开,内容和时间都不报(私话)
   notes: { count: noteStore.count(), undelivered: noteStore.undeliveredCount(), app: !!NOTE_APP_URL }, // 小纸条:只报条数与信纸页开关
   fuyan: { count: fuyanInbox.list().length, unread: fuyanInbox.unread() }, // 傅言的信箱:只报条数
@@ -1531,7 +1542,14 @@ try {
 } catch { log("[sticker-app] invalid public URL; menu disabled"); }
 const stickerNames = () => stickerLibrary.error ? [] : stickerLibrary.records().map(e => e.name);
 const hasSticker = (n) => !stickerLibrary.error && !!stickerLibrary.find(n, { aiOnly: true });
-let runtimeMcpConfig = null;
+let runtimeMcpConfig = null, runtimeWhereMcpConfig = null;
+function modelMcpConfig() {
+  const source = stickerRuntimeMcpConfig();
+  if (!WHERE_ON) return source;
+  if (runtimeWhereMcpConfig) return runtimeWhereMcpConfig;
+  try { return runtimeWhereMcpConfig = whereMcpConfig(source, { port: PORT, token: WHERE_MCP_TOKEN }); }
+  catch (e) { log("[where] MCP config unavailable", e.code || "invalid_config"); return source; }
+}
 function stickerRuntimeMcpConfig() {
   if (!STICKER_TOOLS_ON) return MCP_CONFIG;
   if (runtimeMcpConfig) return runtimeMcpConfig;
@@ -1791,8 +1809,37 @@ app.post("/stickers/reload", (req, res) => {
 });
 
 let cedarGameWatch = null;
+const whereStore = WHERE_ON ? new WhereStore({ file: process.env.WHERE_FILE || DEFAULT_WHERE_FILE }) : null;
+let WHERE_APP_URL = "";
+if (WHERE_ON) {
+  try {
+    const base = process.env.WHERE_APP_URL || (process.env.NOTE_APP_URL ? new URL("/where-app", process.env.NOTE_APP_URL).href
+      : STICKER_APP_URL ? new URL("/where-app", STICKER_APP_URL).href : "");
+    WHERE_APP_URL = whereAppUrl(base);
+  } catch { log("[where] invalid Mini App URL; native buttons remain available"); }
+}
+const whereTelegram = WHERE_ON ? createWhereTelegram({ ownerId: WHERE_OWNER_ID, store: whereStore, api: tgApi,
+  timeZone: WHERE_TIMEZONE, icon: WHERE_ICON, appUrl: WHERE_APP_URL, log }) : null;
+if (WHERE_ON) {
+  mountWhereMcp(app, { token: WHERE_MCP_TOKEN, store: whereStore, timeZone: WHERE_TIMEZONE, log });
+  mountWhereApp(app, { store: whereStore, botToken: TG_TOKEN, ownerId: WHERE_OWNER_ID, api: tgApi,
+    timeZone: WHERE_TIMEZONE, icon: WHERE_ICON, log });
+  // Preserve the existing menu and commands; scope these commands to the owner.
+  (async () => {
+    const scope = { type: "chat", chat_id: WHERE_OWNER_ID };
+    let existing = await tgApi("getMyCommands", { scope });
+    if (!Array.isArray(existing.result) || !existing.result.length) existing = await tgApi("getMyCommands", {});
+    const commands = Array.isArray(existing.result) ? existing.result.slice() : [];
+    for (const [command, description] of [["where", "留下我的标记"], ["where_recent", "查看最近两条标记"], ["cancel", "取消当前草稿"]]) {
+      if (!commands.some(c => c.command === command)) commands.push({ command, description });
+    }
+    const result = await tgApi("setMyCommands", { scope, commands });
+    if (!result.ok) log("[where] command menu unavailable", result.error_code || "send_failed");
+  })().catch(() => log("[where] command menu unavailable"));
+}
 
 async function handleTgMessage(m) {
+  if (whereTelegram && await whereTelegram.message(m)) return;
   if (!m.chat || m.chat.type !== "private") return;
   if (!tgChatId) {
     tgChatId = m.chat.id; log("[tg] chat locked:", tgChatId);
@@ -1900,6 +1947,7 @@ async function tgPoll() {
       if (j.ok) for (const u of j.result) {
         tgOffset = u.update_id + 1;
         if (u.callback_query) {
+          if (whereTelegram && await whereTelegram.callback(u.callback_query)) continue;
           if (!await stickerTelegram.callback(u.callback_query)) await handleNoteCallback(u.callback_query);
         }
         else if (u.message) await handleTgMessage(u.message);
