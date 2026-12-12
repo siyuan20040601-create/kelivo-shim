@@ -8,10 +8,10 @@ test('English-only spoken text is validated independently of Chinese subtitles',
   for(const segments of [[{en:'我在。',zh:'我在。'}],[{en:'',zh:'我在。'}],[],[{en:'Hello.',zh:''}]])assert.throws(()=>englishSegments(segments));
 });
 test('configured proper names are Chinese in subtitles while spoken English stays unchanged',()=>{
-  const names=[{zh:'安安',en:"An'an",aliases:['An’an','An An','AnAn','An-an']}];
+  const names=[{zh:'安安',en:"An'an",aliases:['An’an','An An','AnAn','An-an']},{en:'Mwah',zh:'mua',aliases:['啵','mua']}];
   for(const alias of ["An'an",'An’an','An An','AnAn','an-an']){
     const input={en:"Mwah. Sleep well, An'an.",zh:'啵。睡吧，'+alias+'。'};
-    assert.deepEqual(englishSegments([input],{names}),[{en:input.en,zh:'啵。睡吧，安安。'}]);
+    assert.deepEqual(englishSegments([input],{names}),[{en:input.en,zh:'mua。睡吧，安安。'}]);
     assert.equal(input.zh,'啵。睡吧，'+alias+'。');
   }
   assert.equal(subtitleNames('Banana 和 AnAn 都在。',names),'Banana 和 安安 都在。');

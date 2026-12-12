@@ -57,6 +57,9 @@ uses the English/Chinese mapping as translation guidance, and the voice service
 deterministically restores configured romanized aliases in Chinese subtitles.
 Only the subtitle is normalized; English speech and the resident's original
 reply are preserved. Unknown names are not guessed or globally rewritten.
+The same glossary can preserve preferred expressions: for example,
+`{en:"Mwah",zh:"mua",aliases:["啵","mua"]}` keeps `mua` in Chinese
+subtitles rather than translating it to a different written interjection.
 
 Provider retries can abort an older playback signal while the resident turn
 continues. Recovery jobs are serialized: a repeated transcript reuses the

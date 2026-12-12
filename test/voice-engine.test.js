@@ -141,13 +141,13 @@ test('retry during cancelled English rendering recovers presentation only and ap
   const s=await setup(async()=>{calls++;return "Mwah. Sleep well, An'an.";},async({signal})=>{
     translations++;if(translations===1){rendering();await new Promise((resolve,reject)=>signal.addEventListener('abort',()=>reject(new Error('cancelled')),{once:true}));}
     return[{en:"Mwah. Sleep well, An'an.",zh:"啵。睡吧，An'an。"}];
-  },{captionNames:[{en:"An'an",zh:'安安'}]});
+  },{captionNames:[{en:"An'an",zh:'安安'},{en:'Mwah',zh:'mua',aliases:['啵','mua']}]});
   try{
     await s.login();const c=await s.connect(),socket=s.socket('conv-1'),old=new AbortController();s.callbacks.onInit('conv-1',socket);
     const transcript=[{role:'user',content:'晚安。'}],first=s.callbacks.onTranscript(transcript,old.signal,socket);await began;
     old.abort();const retry=s.callbacks.onTranscript(transcript,new AbortController().signal,socket);await Promise.all([first,retry]);
     assert.equal(calls,1);assert.equal(translations,2);assert.deepEqual(socket.sent,["Mwah. Sleep well, An'an."]);
-    const saved=JSON.parse(fs.readFileSync(s.file)).calls[0].messages[0];assert.equal(saved.reply,"Mwah. Sleep well, An'an.");assert.equal(saved.segments[0].zh,'啵。睡吧，安安。');
+    const saved=JSON.parse(fs.readFileSync(s.file)).calls[0].messages[0];assert.equal(saved.reply,"Mwah. Sleep well, An'an.");assert.equal(saved.segments[0].zh,'mua。睡吧，安安。');
     await s.req('/api/end',{callId:c.callId,reason:'provider-error'});const detail=await(await s.req('/api/calls/'+c.callId)).json();assert.equal(detail.endReason,'provider-error');assert.equal(detail.clientEndReason,'provider-error');
   }finally{await s.close();}
 });
