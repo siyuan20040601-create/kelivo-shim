@@ -64,10 +64,11 @@ pinned Claude CLI image, with no persona, original HOME or session-history
 mounts. Override the image's entrypoint to run this script directly. A private
 read-only `/run/translation-config.json` supplies `key`, `oauthToken`, `cli`
 and optional `model` (default `haiku`). Expose its port 3461 only on the private
-container network. The main voice config adds `translationUrl` and
+container network. Set `PORT=3461` explicitly when reusing a core image whose
+default environment may set another port. The main voice config adds `translationUrl` and
 `translationKey`; these never reach the browser.
 
-The worker has a fresh temporary working directory, `--bare`, no tools, an
+The worker has a fresh temporary working directory and HOME, no tools, an
 empty strict MCP config, no settings sources, and `--no-session-persistence`.
 It sees only the current spoken reply as translation data. Its translation
 instructions never enter the resident session, which is not resumed, forked

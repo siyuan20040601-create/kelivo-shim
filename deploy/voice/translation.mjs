@@ -14,7 +14,9 @@ function translate(text,signal){
   return new Promise((resolve,reject)=>{
     const cwd=fs.mkdtempSync('/tmp/voice-english-');
     const env={PATH:process.env.PATH,HOME:'/tmp/voice-english-home',LANG:'C.UTF-8',DISABLE_AUTOUPDATER:'1',CLAUDE_CODE_SKIP_PROMPT_HISTORY:'1',CLAUDE_CODE_OAUTH_TOKEN:config.oauthToken};
-    const args=['-p','--bare','--no-session-persistence','--setting-sources','','--tools','','--strict-mcp-config','--mcp-config','{"mcpServers":{}}','--permission-mode','dontAsk','--model',config.model||'haiku','--output-format','json','--system-prompt',prompt];
+    // --bare deliberately ignores OAuth. Isolation comes from the separate
+    // container, empty HOME/cwd, disabled settings and tools, not that flag.
+    const args=['-p','--no-session-persistence','--setting-sources','','--settings','{"disableAllHooks":true,"autoMemoryEnabled":false}','--tools','','--strict-mcp-config','--mcp-config','{"mcpServers":{}}','--permission-mode','dontAsk','--model',config.model||'haiku','--output-format','json','--system-prompt',prompt];
     const child=spawn(config.cli||'/src/node_modules/.bin/claude',args,{cwd,env,stdio:['pipe','pipe','pipe']});
     child.stdout.setEncoding('utf8');
     let out='',failed=false;const stop=()=>{failed=true;child.kill('SIGKILL');};
