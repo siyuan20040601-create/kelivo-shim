@@ -3,17 +3,20 @@ import { ElevenLabsClient } from '@elevenlabs/elevenlabs-js';
 import { createVoiceService } from '../../voice-service.js';
 import { createResidentVoiceAdapter, engineSettings } from '../../voice-bridge.js';
 import { currentVoice } from '../../call-service.js';
+import { renderEnglish } from '../../voice-english.js';
 
 const config=JSON.parse(fs.readFileSync(process.env.CALL_CONFIG||'/run/call-config.json','utf8'));
-if(!config.engineId||!config.residentStateFile||!config.wsUrl)throw new Error('Speech engine not configured');
+if(!config.engineId||!config.residentStateFile||!config.wsUrl||!config.translationUrl||!config.translationKey)throw new Error('Speech engine English renderer not configured');
 const client=new ElevenLabsClient({apiKey:config.elevenlabsKey});
 const engine=await client.speechEngine.get(config.engineId);
 const residentReply=createResidentVoiceAdapter({upstream:config.upstream,key:config.shimKey,stateFile:config.residentStateFile});
 const {server,callbacks}=createVoiceService({key:config.shimKey,name:config.name,file:process.env.CALL_HISTORY_FILE||'/data/voice-calls.json',residentReply,
+  renderReply:args=>renderEnglish({...args,url:config.translationUrl,key:config.translationKey}),
   async createToken(){
     const voice=await currentVoice({upstream:config.upstream,key:config.shimKey});
     await client.speechEngine.update(config.engineId,{tts:engineSettings({wsUrl:config.wsUrl,voice}).tts});
-    return client.conversationalAi.conversations.getWebrtcToken({agentId:config.engineId});
+    const token=await client.conversationalAi.conversations.getWebrtcToken({agentId:config.engineId});
+    return {...token,speed:voice.speed||1};
   },
 });
 const attachment=engine.attach(server,'/call/speech/ws',callbacks);

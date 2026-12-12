@@ -41,9 +41,12 @@ login, token creation or connection alone. The existing resident process is
 neither replaced nor cancelled by interruption or hangup. Completed replies are
 retained even when playback is interrupted; uncertain turns never auto-resubmit.
 
-Speech uses the natural reply, preferring existing `[语音]` blocks when present.
-It does not force English in the shared session. A separate translation layer
-would be needed to always speak English while preserving Chinese text replies.
+Speech uses the natural reply, preferring existing `[语音]` blocks when present,
+then renders English dialogue and matching short Chinese captions through a
+separate private translation worker. The resident conversation receives no
+translation instructions and retains its original reply and language. Only
+validated English reaches Speech Engine TTS. A rendering failure retains the
+original reply and shows a status message; it never falls back to Chinese audio.
 The original voice configuration is read before each call; provider-supported
 voice ID, model, speed, stability and similarity fields follow it. The original
 chat voice configuration itself is never updated.
@@ -53,6 +56,32 @@ with call transcript retention set to one day; the original resident history and
 local call text are governed separately. Calls end when the page is hidden.
 This is browser voice chat, not a native Telegram call. Test on the actual phone;
 desktop component tests do not establish microphone permission or audio quality.
+
+## Isolated English presentation
+
+Run `deploy/voice/translation.mjs` in a separate container using the already
+pinned Claude CLI image, with no persona, original HOME or session-history
+mounts. Override the image's entrypoint to run this script directly. A private
+read-only `/run/translation-config.json` supplies `key`, `oauthToken`, `cli`
+and optional `model` (default `haiku`). Expose its port 3461 only on the private
+container network. The main voice config adds `translationUrl` and
+`translationKey`; these never reach the browser.
+
+The worker has a fresh temporary working directory, `--bare`, no tools, an
+empty strict MCP config, no settings sources, and `--no-session-persistence`.
+It sees only the current spoken reply as translation data. Its translation
+instructions never enter the resident session, which is not resumed, forked
+or reset. This adds a separate translation request using the existing account.
+Interrupting speech can cancel this worker while preserving the completed
+resident reply. The worker must fail closed on invalid bilingual output.
+
+The interface follows the supplied call reference: generous space, a soft
+amber orb, small English/Chinese sentence cues, timer and three icon controls.
+Live speech transcription is in the records panel rather than a card over the
+call screen. Authenticated `/call/api/live/:id` supplies presentation metadata;
+unchanged revisions avoid re-sending the entire caption set. Provider character
+alignment is used when available. WebRTC has no exact chunk-playback callback,
+so caption timing otherwise uses an estimated reading clock from speaking mode.
 
 `node --test test/voice-engine.test.js` checks owner token gating, preserving the
 current system exactly, no added instructions/history replay, idempotency, token

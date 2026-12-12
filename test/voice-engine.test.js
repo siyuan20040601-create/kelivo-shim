@@ -45,9 +45,9 @@ test('engine settings preserve the original voice identity and protect private c
   assert.equal(v.turn.speculativeTurn,false);assert.equal(v.overrides.firstMessage,false);assert.equal(v.callLimits.agentConcurrencyLimit,1);
 });
 
-async function setup(residentReply=async()=> '自然回复。'){
+async function setup(residentReply=async()=> '自然回复。',renderReply=async({text})=>[{en:'An English reply.',zh:text}]){
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'voice-engine-')),file=path.join(dir,'calls.json');let tokens=0;
-  const s=createVoiceService({key:'existing-key',file,residentReply,createToken:async()=>({token:'private-room-token',conversationId:'conv-'+(++tokens)})});
+  const s=createVoiceService({key:'existing-key',file,residentReply,renderReply,createToken:async()=>({token:'private-room-token',conversationId:'conv-'+(++tokens)})});
   s.server.listen(0,'127.0.0.1');await new Promise(r=>s.server.once('listening',r));const origin='http://127.0.0.1:'+s.server.address().port;let cookie='',csrf='';
   const req=(route,body,headers={})=>fetch(origin+'/call'+route,{method:body===undefined?'GET':'POST',redirect:'manual',headers:{Cookie:cookie,Origin:origin,'Content-Type':'application/json','x-call-csrf':csrf,...headers},...(body===undefined?{}:{body:JSON.stringify(body)})});
   const login=async()=>{const r=await req('/login',{key:'existing-key'});cookie=r.headers.get('set-cookie').split(';')[0];csrf=(await(await req('/api/state')).json()).csrf;return r;};
@@ -120,7 +120,30 @@ test('uncertain turns survive restart and never automatically resubmit; audio er
     await s.callbacks.onTranscript([{role:'user',content:'不要重发'}],new AbortController().signal,socket);
     assert.equal(JSON.parse(fs.readFileSync(s.file)).calls[0].messages[0].state,'complete');
     const saved=JSON.parse(fs.readFileSync(s.file));saved.calls[0].messages.push({id:'pending',state:'pending',text:'连接断开前的原话'});fs.writeFileSync(s.file,JSON.stringify(saved));
-    const restarted=createVoiceService({key:'existing-key',file:s.file,residentReply:async()=>{calls++;},createToken:async()=>{}});restarted.server.close();
+    const restarted=createVoiceService({key:'existing-key',file:s.file,residentReply:async()=>{calls++;},renderReply:async()=>[],createToken:async()=>{}});restarted.server.close();
     const history=JSON.parse(fs.readFileSync(s.file));assert.equal(history.calls[0].messages[1].state,'uncertain');assert.equal(calls,1);assert.ok(history.calls[0].ended);
+  }finally{await s.close();}
+});
+
+test('English speech and Chinese captions are presentation-only; live captions require authentication',async()=>{
+  const s=await setup(async()=> '但是安安，我说真的。',async({text})=>{assert.equal(text,'但是安安，我说真的。');return[{en:"But An'an, I'm being serious.",zh:'但是安安，我说真的。'}];});
+  try{
+    assert.equal((await s.req('/api/live/00000000-0000-0000-0000-000000000000')).status,401);
+    await s.login();const c=await s.connect(),socket=s.socket('conv-1');s.callbacks.onInit('conv-1',socket);
+    await s.callbacks.onTranscript([{role:'user',content:'你是认真的吗？'}],new AbortController().signal,socket);
+    assert.deepEqual(socket.sent,["But An'an, I'm being serious."]);
+    const live=await(await s.req('/api/live/'+c.callId)).json();assert.equal(live.message.renderState,'ready');assert.equal(live.message.segments[0].zh,'但是安安，我说真的。');
+    assert.equal((await(await s.req('/api/live/'+c.callId+'?since='+encodeURIComponent(live.revision))).json()).unchanged,true);
+    const saved=JSON.parse(fs.readFileSync(s.file)).calls[0].messages[0];assert.equal(saved.reply,'但是安安，我说真的。');assert.equal(saved.state,'complete');
+  }finally{await s.close();}
+});
+
+test('failed English rendering never speaks the Chinese reply or changes its completed native state',async()=>{
+  const s=await setup(async()=> '原来的中文回复。',async()=>{throw new Error('renderer offline');});
+  try{
+    await s.login();const c=await s.connect(),socket=s.socket('conv-1');s.callbacks.onInit('conv-1',socket);
+    await s.callbacks.onTranscript([{role:'user',content:'你好'}],new AbortController().signal,socket);
+    assert.deepEqual(socket.sent,[]);const live=await(await s.req('/api/live/'+c.callId)).json();assert.equal(live.message.renderState,'error');
+    const saved=JSON.parse(fs.readFileSync(s.file)).calls[0].messages[0];assert.equal(saved.reply,'原来的中文回复。');assert.equal(saved.state,'complete');
   }finally{await s.close();}
 });
