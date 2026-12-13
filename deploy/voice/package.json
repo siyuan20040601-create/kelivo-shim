@@ -1,0 +1,8 @@
+{
+  "name": "resident-speech-engine",
+  "private": true,
+  "type": "module",
+  "scripts": {"build": "esbuild ../../web/voice-app.js --bundle --minify --format=iife --target=safari16 --outfile=../../web/voice-app.bundle.js"},
+  "dependencies": {"@elevenlabs/elevenlabs-js": "2.82.0", "@elevenlabs/client": "1.41.0", "ws": "8.18.3"},
+  "devDependencies": {"esbuild": "0.28.2"}
+}

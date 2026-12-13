@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#faf8f5"><title>通话</title><link rel="stylesheet" href="/call/app.css"><script src="/call/app.js" defer></script></head>
+<body>
+<main class="call-screen">
+  <nav class="topbar"><a class="icon" href="/home" aria-label="返回">‹</a><span class="eyebrow">A LITTLE CLOSER</span><button class="icon" id="history" aria-label="通话记录">☷</button></nav>
+  <header><h1 id="name">通话</h1><p id="connection">想说的话，都能在这里听见。</p></header>
+  <div class="orb-stage" aria-hidden="true"><div class="orb"><i></i><i></i><i></i><div class="orb-core"></div></div><span class="orbit one"></span><span class="orbit two"></span></div>
+  <section class="captions" aria-live="polite" aria-atomic="true"><p class="spoken" id="spoken">Whenever you're ready.</p><p class="subtitle" id="subtitle">准备好了，就接通吧。</p></section>
+  <div class="call-bottom"><p class="status" id="status" role="status"></p><time id="timer">00:00</time>
+    <button class="connect primary" id="connect">接通</button>
+    <div class="controls" id="controls" hidden>
+      <button class="round microphone" id="microphone" aria-label="开始录音" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M8 22h8"/></svg><span>说话</span></button>
+      <button class="round" id="keyboard" aria-label="打开键盘" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M5 9h1m3 0h1m3 0h1m3 0h1M5 12h1m3 0h1m3 0h1m3 0h1M7 15h10"/></svg><span>打字</span></button>
+      <button class="round hangup" id="hangup" aria-label="挂断"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13c5-5 13-5 18 0l-2 4-4-2v-3H9v3l-4 2Z"/></svg><span>挂断</span></button>
+      <button class="round" id="speaker" aria-label="关闭声音" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h4l5-4v14l-5-4H4ZM17 8q5 4 0 8M19 5q8 7 0 14"/></svg><span>声音</span></button>
+    </div>
+    <div class="secondary-controls" id="secondary" hidden><button id="interrupt">打断</button><button id="replay" disabled>重听</button></div>
+    <button id="resume" class="resume" hidden>点一下，继续播放声音</button>
+    <div class="recording-tools" id="recording-tools" hidden><span id="recording-time">00:00</span><button id="cancel-recording">取消录音</button></div>
+    <p class="hint" id="hint">说话或打字，他用熟悉的声音回答。</p>
+  </div>
+  <form class="composer" id="composer" hidden><label class="sr-only" for="message">想对他说的话</label><textarea id="message" rows="2" maxlength="1200" placeholder="想说什么，就写在这里…"></textarea><button type="submit" id="send" aria-label="发送">↑</button><small>发送后收起键盘，听他回答。</small></form>
+</main>
+<dialog id="records"><header><h2>我们的通话</h2><button id="close-records" class="icon" aria-label="关闭通话记录">×</button></header><div id="record-list"></div><article id="record-detail"></article></dialog>
+</body></html>
