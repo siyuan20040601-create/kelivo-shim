@@ -65,15 +65,15 @@ test('real audio boundaries advance cues without a cumulative 2.4 second delay',
   const first=[...readable[0].en+' '],span=1700/first.length;
   p.addAlignment({chars:first,char_start_times_ms:first.map((_,i)=>i*span),char_durations_ms:first.map(()=>span)});
   p.addAlignment({chars:[...readable[1].en],char_start_times_ms:[...readable[1].en].map((_,i)=>i*40)});
-  assert.deepEqual(p.cue(1700),readable[0]);assert.deepEqual(p.cue(1800),readable[1]);
+  assert.deepEqual(p.cue(1700),readable[0]);assert.deepEqual(p.cue(1899),readable[0]);assert.deepEqual(p.cue(1901),readable[1]);
   p.audioStart(2000);assert.equal(p.startedAt,200);
 });
 
 test('provider timing wins over reading dwell for closely spaced spoken cues',()=>{
   const p=new CaptionPlayback(readable,1,0);p.audioStart(0);
   for(const s of readable){const chars=[...s.en+' '],step=500/chars.length;p.addAlignment({chars,char_start_times_ms:chars.map((_,i)=>i*step),char_durations_ms:chars.map(()=>step)});}
-  assert.equal(p.cue(400).en,readable[1].en);
-  assert.equal(p.cue(900).en,readable[2].en);
+  assert.equal(p.cue(501).en,readable[1].en);
+  assert.equal(p.cue(1001).en,readable[2].en);
 });
 test('late timing catches up to current audio without replaying overdue cues',()=>{
   const p=new CaptionPlayback(readable,1,0);p.audioStart(0);
@@ -85,4 +85,14 @@ test('a delayed animation frame follows the audio clock without a caption backlo
   const p=new CaptionPlayback(readable,1,0);p.audioStart(0);
   assert.equal(p.cue(20000).en,readable[2].en);
   assert.equal(p.cue(20016).en,readable[2].en);
+});
+test('a long output silence freezes estimated captions until audio resumes',()=>{
+  const p=new CaptionPlayback(readable,1,0);p.audioSample(0,true);p.audioSample(1000,false);
+  assert.equal(p.cue(4000).en,readable[0].en);
+  p.audioSample(5000,true);assert.equal(p.cue(5000).en,readable[0].en);
+  assert.equal(p.cue(6000).en,readable[1].en);
+});
+test('Chinese name correction is limited to confirmed full-name variants',()=>{
+  const result=englishSegments([{en:'Names.',zh:'张晨和张思远，早晨去远方。'}]);
+  assert.equal(result[0].zh,'张辰和张思源，早晨去远方。');
 });

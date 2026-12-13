@@ -47,9 +47,9 @@ export class CallRecording{
     try{
       this.canvas=this.env.document.createElement('canvas');this.canvas.width=1080;this.canvas.height=1920;
       if(!this.canvas.captureStream)throw new Error('canvas capture unsupported');
-      this.draw();this.canvasStream=this.canvas.captureStream(30);
+      this.draw();this.canvasStream=this.canvas.captureStream(20);
       this.createPart('video',new this.env.MediaStream([...this.canvasStream.getVideoTracks(),...this.destination.stream.getAudioTracks()]));
-      this.frames=this.env.setInterval(()=>this.draw(),1000/30);
+      this.frames=this.env.setInterval(()=>this.draw(),50);
     }catch{this.canvasStream?.getTracks().forEach(track=>track.stop());this.canvasStream=null;this.warn('这个浏览器暂时只能保存音频。');}
     this.onState({phase:'recording',video:!!this.parts.video});
   }

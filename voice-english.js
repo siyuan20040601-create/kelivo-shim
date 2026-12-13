@@ -2,7 +2,8 @@
 // with translation, subtitle or output-format instructions.
 export function subtitleNames(text,names=[]) {
   let result=text;
-  for(const name of (Array.isArray(names)?names:[]).slice(0,20)){
+  const defaults=[{zh:'张辰',aliases:['张晨']},{zh:'张思源',aliases:['张思远','张思原']}];
+  for(const name of [...(Array.isArray(names)?names:[]).slice(0,20),...defaults]){
     if(typeof name?.zh!=='string'||!name.zh||name.zh.length>40)continue;
     const aliases=[name.en,...(Array.isArray(name.aliases)?name.aliases:[])].filter(s=>typeof s==='string'&&s&&s.length<=60);
     if(!aliases.length)continue;

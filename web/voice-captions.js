@@ -37,16 +37,27 @@ export class CaptionTimeline {
 export class CaptionPlayback {
   constructor(segments,speed=1,receivedAt=0){
     this.timeline=new CaptionTimeline(groupCaptionSegments(segments),speed);this.index=0;
-    this.shownAt=receivedAt;this.startedAt=null;this.fallbackAt=receivedAt+350;this.stopped=false;this.hasAudioStart=false;
+    this.shownAt=receivedAt;this.startedAt=null;this.fallbackAt=receivedAt+350;this.stopped=false;this.hasAudioStart=false;this.silenceAt=null;this.pausedMs=0;
   }
   start(at){if(this.startedAt===null&&!this.stopped)this.startedAt=Math.max(at,this.shownAt);}
   audioStart(at){if(!this.hasAudioStart&&!this.stopped){this.startedAt=at;this.hasAudioStart=true;}}
+  audioSample(at,active){
+    if(this.stopped)return;
+    if(active){
+      this.audioStart(at);
+      if(this.silenceAt!==null){this.pausedMs+=Math.max(0,at-this.silenceAt-300);this.silenceAt=null;}
+    }else if(this.hasAudioStart&&this.silenceAt===null)this.silenceAt=at;
+  }
   interrupt(){this.stopped=true;}
   addAlignment(value){this.timeline.addAlignment(value);}
   cue(at){
     const current=this.timeline.segments[this.index];
     if(!current)return null;
-    const target=this.timeline.indexAt(at-(this.startedAt??this.fallbackAt)+120);
+    // No predictive lead. In fallback mode, long output silences stop the
+    // estimated clock instead of displaying words that have not been heard.
+    // Provider timings already include pauses, so do not adjust those twice.
+    const pause=this.timeline.aligned.size>1?0:this.pausedMs+(this.silenceAt===null?0:Math.max(0,at-this.silenceAt-300));
+    const target=this.timeline.indexAt(at-(this.startedAt??this.fallbackAt)-pause);
     // Audio timing takes precedence over the estimated reading-time guard.
     // Replaying overdue cues one by one adds another delay after every cue,
     // especially when alignment or a browser animation frame arrives late.
