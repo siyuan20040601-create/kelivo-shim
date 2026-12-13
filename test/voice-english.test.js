@@ -68,3 +68,21 @@ test('real audio boundaries advance cues without a cumulative 2.4 second delay',
   assert.deepEqual(p.cue(1700),readable[0]);assert.deepEqual(p.cue(1800),readable[1]);
   p.audioStart(2000);assert.equal(p.startedAt,200);
 });
+
+test('provider timing wins over reading dwell for closely spaced spoken cues',()=>{
+  const p=new CaptionPlayback(readable,1,0);p.audioStart(0);
+  for(const s of readable){const chars=[...s.en+' '],step=500/chars.length;p.addAlignment({chars,char_start_times_ms:chars.map((_,i)=>i*step),char_durations_ms:chars.map(()=>step)});}
+  assert.equal(p.cue(400).en,readable[1].en);
+  assert.equal(p.cue(900).en,readable[2].en);
+});
+test('late timing catches up to current audio without replaying overdue cues',()=>{
+  const p=new CaptionPlayback(readable,1,0);p.audioStart(0);
+  const chars=[...readable.map(s=>s.en).join(' ')];p.addAlignment({chars,char_start_times_ms:chars.map((_,i)=>i*10),char_durations_ms:chars.map(()=>10)});
+  assert.equal(p.cue(4000).en,readable[2].en);
+  p.audioStart(5000);assert.equal(p.startedAt,0);
+});
+test('a delayed animation frame follows the audio clock without a caption backlog',()=>{
+  const p=new CaptionPlayback(readable,1,0);p.audioStart(0);
+  assert.equal(p.cue(20000).en,readable[2].en);
+  assert.equal(p.cue(20016).en,readable[2].en);
+});
