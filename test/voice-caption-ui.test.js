@@ -7,11 +7,12 @@ import {VoiceMotion,pcm16Level} from '../web/voice-visualizer.js';
 
 // Exercise the real page callbacks with reordered SDK/HTTP events. No provider,
 // resident model, microphone or private history is used by this fixture.
-async function page(){
-  let clock=0,frame,interval,callbacks,stream,sequence=1,volume=0;const elements=new Map(),styles=new Map();
+async function page({record=false}={}){
+  let clock=0,frame,interval,callbacks,stream,sequence=1,volume=0,adapterFactory;const elements=new Map(),styles=new Map(),recorded=[],sdk=[];
   const element=id=>{if(!elements.has(id))elements.set(id,{textContent:'',hidden:false,disabled:false,setAttribute(){},classList:{remove(){},toggle(){}},style:{setProperty(name,value){styles.set(name,value);}}});return elements.get(id);};
   const conversation={endSession:async()=>{},getOutputVolume:()=>volume,setVolume(){},setMicMuted(){}};
-  const context={CaptionPlayback,VoiceMotion,pcm16Level,WebAudioAdapter:class{},setWebRTCAudioAdapterFactory(){},localRecording:async()=>null,console,Response,URL,Map,Promise,Date:class extends Date{static now(){return clock;}},EventSource:class{constructor(){stream=this;this.readyState=1;}close(){this.readyState=2;}},
+  element('keep-call').checked=record;
+  const context={CaptionPlayback,VoiceMotion,pcm16Level,WebAudioAdapter:class{setupInputAnalysis(track){sdk.push(['input',track]);return 'analysis';}async attachRemoteTrack(track){sdk.push(['remote',track]);}},setWebRTCAudioAdapterFactory:factory=>{adapterFactory=factory;},CallRecording:class{constructor(){recorded.push(['created']);}start(){recorded.push(['start']);}addTrack(who,track){recorded.push([who,track]);}async finish(){return {}; }},localRecording:async()=>null,console,Response,URL,Map,Promise,Date:class extends Date{static now(){return clock;}},EventSource:class{constructor(){stream=this;this.readyState=1;}close(){this.readyState=2;}},
     Conversation:{startSession:async options=>{callbacks=options;options.onConnect();return conversation;}},
     document:{getElementById:element,body:element('body'),documentElement:element('root'),addEventListener(){}},
     location:{pathname:'/call',reload(){}},window:{addEventListener(){}},performance:{now:()=>clock},
@@ -22,10 +23,19 @@ async function page(){
   const source=fs.readFileSync(new URL('../web/voice-app.js',import.meta.url),'utf8').replace(/^import .*;\n/gm,'');
   vm.runInNewContext(source,context);await element('connect').onclick();await Promise.resolve();
   assert.equal(callbacks.workletPaths.rawAudioProcessor,'/call/raw-audio-processor.js');
-  return {callbacks,text:id=>element(id).textContent,tick:at=>{clock=at;frame();},second:()=>interval(),setOutput:value=>{volume=value;},level:()=>Number(styles.get('--level')),mute:()=>element('speaker').onclick(),
+  return {callbacks,adapter:()=>adapterFactory(),recorded,sdk,text:id=>element(id).textContent,tick:at=>{clock=at;frame();},second:()=>interval(),setOutput:value=>{volume=value;},level:()=>Number(styles.get('--level')),mute:()=>element('speaker').onclick(),
     push:(message,order=++sequence)=>stream.onmessage({data:JSON.stringify({sequence:order,revision:`${message.id}:${message.renderState}`,speed:1,message})})};
 }
 const segments=[{en:'The first line stays readable.',zh:'第一句看得清楚。'},{en:'Then this line follows naturally.',zh:'然后自然到下一句。'}];
+
+test('page adapter records only the remote track and preserves normal SDK mic analysis',async()=>{
+  const p=await page({record:true}),adapter=p.adapter(),mic={kind:'audio',id:'mic'},remote={kind:'audio',id:'remote'};
+  assert.equal(adapter.setupInputAnalysis(mic),'analysis');await adapter.attachRemoteTrack({mediaStreamTrack:remote});
+  assert.deepEqual(p.recorded.map(x=>x[0]),['created','start','remote']);assert.equal(p.recorded[2][1],remote);assert.equal(p.sdk[0][1],mic);assert.equal(p.sdk[1][0],'remote');
+});
+test('turning off save leaves the recorder unopened while the call can connect',async()=>{
+  const p=await page();await p.adapter().attachRemoteTrack({mediaStreamTrack:{kind:'audio'}});assert.equal(p.recorded.length,0);assert.equal(p.sdk.length,1);assert.equal(p.text('record-state'),'本次不录制。');
+});
 
 test('page shows captions immediately, holds them through listening/chunk changes and late ASR',async()=>{
   const p=await page();p.push({id:'reply-1',text:'你在吗',state:'pending',renderState:'waiting',segments:[]});

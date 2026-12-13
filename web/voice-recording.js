@@ -86,7 +86,7 @@ export async function localRecording(value){
   if(!globalThis.indexedDB)return null;
   return new Promise(resolve=>{
     let settled=false;const finish=value=>{if(settled)return;settled=true;clearTimeout(timeout);resolve(value);};const timeout=setTimeout(()=>finish(null),3000);
-    const request=indexedDB.open('call-keepsake',1);
+    let request;try{request=indexedDB.open('call-keepsake',1);}catch{finish(null);return;}
     request.onupgradeneeded=()=>request.result.createObjectStore('last');
     request.onerror=()=>finish(null);
     request.onsuccess=()=>{const db=request.result;if(settled){db.close();return;}try{const tx=db.transaction('last',value?'readwrite':'readonly'),store=tx.objectStore('last');const operation=value?store.put(value,'recording'):store.get('recording');let result;

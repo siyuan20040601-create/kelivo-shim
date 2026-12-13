@@ -23,7 +23,7 @@ function recordingState(value){if(value.warning)$('record-state').textContent=va
 async function finishRecording(current,open=true){
   if(!current)return;finishingRecording=true;$('connect').disabled=true;
   try{const result=await current.finish();if(result.audio||result.video){savedRecording=result;$('save-call').hidden=false;$('record-state').textContent=result.warnings.length?result.warnings.join(' '):'本次通话已录好，可以保存。';
-    void localRecording(result).then(saved=>{if(!saved&&savedRecording===result){result.warnings.push('浏览器未能保留副本，请在离开页面前下载。');$('save-note').textContent=result.warnings.join(' ');}});
+    if(!preview)void localRecording(result).then(saved=>{if(!saved&&savedRecording===result){result.warnings.push('浏览器未能保留副本，请在离开页面前下载。');$('save-note').textContent=result.warnings.join(' ');}});
     if(open&&!document.hidden)showRecording();
   }else $('record-state').textContent='本次没有录到可保存的文件。';}
   finally{finishingRecording=false;$('connect').disabled=false;}
@@ -151,7 +151,7 @@ async function previewRecording(){
       const at=ctx.currentTime;for(const [delay,volume]of (who==='mic'?[[0,.15],[2,0],[4,.15],[6,0]]:[[0,0],[2,.15],[4,.15],[8,0]]))gain.gain.setValueAtTime(volume,at+delay);source.start();
     }
     started=Date.now();recording.start();$('connect').hidden=true;$('hangup').hidden=false;$('record-option').hidden=true;
-    for(const [ms,en,zh,level]of [[0,'Your voice is excluded','测试：你的音轨不进入录制',0],[2000,'His original voice','测试：只保存他的音轨',.15],[4000,'Only his voice, even during overlap','测试：同时有声音时，仍只保存他的音轨',.15],[6000,'A pause stays a pause','测试：保留真实等待时长',.15]])setTimeout(()=>{if(demoAudio!==ctx)return;caption(en,zh);outputLevel=level;outputAt=performance.now();},ms);
+    for(const [ms,en,zh,level]of [[0,'Your voice is excluded','测试：你的音轨不进入录制',0],[2000,'His original voice','测试：只保存他的音轨',.15],[4000,'Only his voice, even during overlap','测试：同时有声音时，仍只保存他的音轨',.15],[6000,'Still only his voice','测试：始终只保存他的音轨',.15]])setTimeout(()=>{if(demoAudio!==ctx)return;caption(en,zh);outputLevel=level;outputAt=performance.now();},ms);
     status('本地录制测试 · 8 秒，不使用麦克风或真实通话');setTimeout(()=>{if(demoAudio===ctx)void end('测试录制已完成。');},8100);
   }catch(error){const current=recording;recording=null;demoAudio=null;await Promise.allSettled([ctx.close(),current?.finish()]);status(error.message||'录制测试没有启动。');}
 }
