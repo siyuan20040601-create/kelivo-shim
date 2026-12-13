@@ -11,7 +11,7 @@ async function page(){
   let clock=0,frame,interval,callbacks,stream,sequence=1,volume=0;const elements=new Map(),styles=new Map();
   const element=id=>{if(!elements.has(id))elements.set(id,{textContent:'',hidden:false,disabled:false,setAttribute(){},classList:{remove(){},toggle(){}},style:{setProperty(name,value){styles.set(name,value);}}});return elements.get(id);};
   const conversation={endSession:async()=>{},getOutputVolume:()=>volume,setVolume(){},setMicMuted(){}};
-  const context={CaptionPlayback,VoiceMotion,pcm16Level,console,Response,URL,Map,Promise,Date:class extends Date{static now(){return clock;}},EventSource:class{constructor(){stream=this;this.readyState=1;}close(){this.readyState=2;}},
+  const context={CaptionPlayback,VoiceMotion,pcm16Level,WebAudioAdapter:class{},setWebRTCAudioAdapterFactory(){},localRecording:async()=>null,console,Response,URL,Map,Promise,Date:class extends Date{static now(){return clock;}},EventSource:class{constructor(){stream=this;this.readyState=1;}close(){this.readyState=2;}},
     Conversation:{startSession:async options=>{callbacks=options;options.onConnect();return conversation;}},
     document:{getElementById:element,body:element('body'),documentElement:element('root'),addEventListener(){}},
     location:{pathname:'/call',reload(){}},window:{addEventListener(){}},performance:{now:()=>clock},

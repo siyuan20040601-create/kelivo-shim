@@ -121,8 +121,8 @@ The centre orb follows smoothed output volume, including a PCM fallback; it
 does not depend on the SDK's occasionally lagging speaking/listening flag.
 The pinned SDK worklet is served at `/call/raw-audio-processor.js` and passed
 via `workletPaths`, so the analyser loads under `script-src 'self'` without
-allowing blob/data scripts. Captured output samples are analysed only in memory,
-never recorded, stored or sent anywhere. Muting/hangup settles the orb and
+allowing blob/data scripts. Output samples for orb motion are analysed in memory.
+Muting/hangup settles the orb and
 reduced-motion preferences are respected. The original colour palette is kept.
 
 `node --test test/voice-engine.test.js` checks owner token gating, preserving the
@@ -214,3 +214,47 @@ fallback on TTS failure, protocol filtering, and exact reuse of the voice recipe
 After deploy check authenticated connection/audio, mobile keyboard and playback,
 interrupt/hangup/replay, and the private call history. A page screenshot alone
 does not verify production inference or audio.
+
+## Saving a call on this device
+
+The optional, visibly checked **保存本次通话** setting records from connection
+to hangup. The pinned SDK's audio-adapter factory is extended only to tap the
+remote original audio track, including replacements. The microphone is never
+connected to the recording graph, and the recorder rejects local mic tracks. Its
+playback, device selection, echo cancellation and analysis still run unchanged.
+No second microphone request or TTS regeneration is used. The remote track feeds
+one Web Audio destination and clock at its original level, preserving pauses
+and interruptions. Your speaking time remains silent in the export. Speaker
+mute affects listening; the remote original track is still saved as requested.
+
+Two MediaRecorders use that same remote-only audio: audio-only, and a 540×960,
+20 fps local canvas rendering of the call name, amber orb, current bilingual
+captions, timer and controls. This is a designed call video, not a screen capture
+of browser chrome. MP4/AAC/H.264 is preferred when supported, otherwise WebM.
+Actual MIME types determine extensions; unsupported canvas/video keeps the
+audio download available. The last encoder chunk is awaited before export.
+Video memory is bounded at 150 MiB, audio at 48 MiB. A size/error stop marks
+that export as partial and keeps the other recorder running. SDK-owned mic and
+remote tracks are never stopped by the recorder. No extra playback path or
+speaker loop is created by the mixing graph.
+
+Hangup presents **保存／分享视频** and **保存／分享音频**, with previews. Native
+file sharing is preferred on supported phones, with normal file download as a
+fallback. The last completed call is retained in this browser's IndexedDB when
+available and can be reopened using the download icon. It replaces only that
+local most-recent recording, never server text history. A storage failure keeps
+the immediate download and visibly advises saving before leaving. Nothing is
+uploaded to the server, translation worker or an additional recording service.
+Provider recording remains disabled. Keep the page open until file preparation
+finishes; browser termination, background suspension or storage pressure can
+interrupt capture and cannot guarantee recovery of an unfinished recording.
+
+`/call/preview?recording=1` is an explicit local, eight-second recording check.
+It synthesizes a rejected 440 Hz mic track and an accepted 880 Hz remote track,
+then exercises waiting, speaking and overlapping intervals. It never requests mic access, a provider
+token, a model reply or real call history. Downloaded files can be decoded to
+verify the absence of the mic signal, remote audio timing and video frames.
+Unit tests cover mic rejection, remote-track replacement, final-chunk ordering,
+format fallback and partial-file limits. Desktop
+media smoke tests do not establish iPhone recording/share behavior; that still
+needs an actual phone check.
