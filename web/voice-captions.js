@@ -45,14 +45,23 @@ export class CaptionPlayback {
   addAlignment(value){this.timeline.addAlignment(value);}
   cue(at){
     const current=this.timeline.segments[this.index];
+    if(!current)return null;
+    const target=this.timeline.indexAt(at-(this.startedAt??this.fallbackAt)+120);
+    // Audio timing takes precedence over the estimated reading-time guard.
+    // Replaying overdue cues one by one adds another delay after every cue,
+    // especially when alignment or a browser animation frame arrives late.
+    if(!this.stopped&&target>this.index&&this.timeline.aligned.has(target)){
+      this.index=target;this.shownAt=at;
+      return this.timeline.segments[this.index];
+    }
     const words=wordCount(current.en);
     const han=(current.zh.match(/\p{Script=Han}/gu)||[]).length;
     // A brief anti-flash guard, not an extra per-cue reading delay. Meaningful
     // grouped captions follow audio boundaries without accumulating lag.
-    const dwell=Math.min(1600,Math.max(900,words*130,han*60));
+    const dwell=this.hasAudioStart?120:Math.min(1600,Math.max(900,words*130,han*60));
     if(!this.stopped&&at-this.shownAt>=dwell&&
-      this.timeline.indexAt(at-(this.startedAt??this.fallbackAt)+120)>this.index){
-      this.index++;this.shownAt=at;
+      target>this.index){
+      this.index=this.hasAudioStart?target:this.index+1;this.shownAt=at;
     }
     return this.timeline.segments[this.index]||null;
   }
