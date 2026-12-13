@@ -96,3 +96,22 @@ test('Chinese name correction is limited to confirmed full-name variants',()=>{
   const result=englishSegments([{en:'Names.',zh:'张晨和张思远，早晨去远方。'}]);
   assert.equal(result[0].zh,'张辰和张思源，早晨去远方。');
 });
+test('English conversion retries one transient failure using the same reply and deadline',async()=>{
+  const requests=[];
+  const result=await renderEnglish({text:'原回复。',url:'http://renderer',fetcher:async(_url,options)=>{
+    requests.push(options);return requests.length===1?Response.json({error:'english_unavailable'},{status:502}):Response.json({segments:[{en:'Original reply.',zh:'原回复。'}]});
+  }});
+  assert.equal(result[0].en,'Original reply.');assert.equal(requests.length,2);
+  assert.equal(requests[0].body,requests[1].body);assert.equal(requests[0].signal,requests[1].signal);
+});
+test('invalid English output gets one repair attempt, but authentication failures do not retry',async()=>{
+  let count=0;
+  const result=await renderEnglish({text:'在。',url:'http://renderer',fetcher:async()=>Response.json({segments:[{en:++count===1?'中文':'Here.',zh:'在。'}]})});
+  assert.equal(count,2);assert.equal(result[0].en,'Here.');
+  count=0;await assert.rejects(renderEnglish({text:'在。',url:'http://renderer',fetcher:async()=>{count++;return new Response('',{status:401});}}));assert.equal(count,1);
+});
+test('cancelled conversion never starts another request',async()=>{
+  const abort=new AbortController();let count=0;
+  await assert.rejects(renderEnglish({text:'在。',url:'http://renderer',signal:abort.signal,fetcher:async()=>{count++;abort.abort();return new Response('',{status:502});}}));
+  assert.equal(count,1);
+});

@@ -92,3 +92,9 @@ test('tentative and final transcripts use the same confirmed name spelling',asyn
   p.push({id:'names',text:'张晨，张思远。',state:'complete',renderState:'ready',segments:[{en:'Names.',zh:'张晨和张思远。'}]});
   assert.equal(p.text('transcript'),'张辰，张思源。');assert.equal(p.text('subtitle'),'张辰和张思源。');
 });
+test('a conversion failure clears the previous reply caption and prevents it advancing again',async()=>{
+  const p=await page();p.push({id:'previous',text:'之前',state:'complete',renderState:'ready',segments});
+  p.push({id:'failed',text:'这次',state:'complete',renderState:'error',segments:[],error:'英文语音暂未生成，原回复已保留在记录中。'});
+  assert.equal(p.text('spoken'),'');assert.equal(p.text('subtitle'),'');assert.match(p.text('status'),/原回复已保留/);
+  p.tick(30000);assert.equal(p.text('spoken'),'');
+});

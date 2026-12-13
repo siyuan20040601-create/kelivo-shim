@@ -20,14 +20,14 @@ function translate(text,signal){
     const args=['-p','--no-session-persistence','--setting-sources','','--settings','{"disableAllHooks":true,"autoMemoryEnabled":false}','--tools','','--strict-mcp-config','--mcp-config','{"mcpServers":{}}','--permission-mode','dontAsk','--model',config.model||'haiku','--output-format','json','--system-prompt',prompt];
     const child=spawn(config.cli||'/src/node_modules/.bin/claude',args,{cwd,env,stdio:['pipe','pipe','pipe']});
     child.stdout.setEncoding('utf8');
-    let out='',failed=false;const stop=()=>{failed=true;child.kill('SIGKILL');};
-    const timer=setTimeout(stop,80000);signal.addEventListener('abort',stop,{once:true});
+    let out='',failed=false,timedOut=false;const stop=()=>{failed=true;child.kill('SIGKILL');};
+    const timer=setTimeout(()=>{timedOut=true;stop();},80000);signal.addEventListener('abort',stop,{once:true});
     child.stdout.on('data',chunk=>{out+=chunk;if(out.length>50000)stop();});
     child.stderr.on('data',()=>{}); // No credentials, supplied text or model output in logs.
     const cleanup=()=>{clearTimeout(timer);signal.removeEventListener('abort',stop);fs.rmSync(cwd,{recursive:true,force:true});};
     child.on('error',()=>{cleanup();reject(new Error('translation_process_failed'));});
     child.on('close',code=>{
-      cleanup();if(code!==0||failed)return reject(new Error('translation_incomplete'));
+      cleanup();if(code!==0||failed)return reject(new Error(signal.aborted?'translation_cancelled':timedOut?'translation_timeout':'translation_process_failed'));
       try{
         const result=JSON.parse(out);if(result.is_error)throw new Error('model_error');
         const raw=typeof result.result==='string'?result.result:out;
@@ -52,7 +52,12 @@ const server=http.createServer(async(req,res)=>{
     let chunks=[],size=0;for await(const chunk of req){size+=chunk.length;if(size>28000)throw new Error('too_large');chunks.push(chunk);}const raw=Buffer.concat(chunks).toString('utf8');
     const {text}=JSON.parse(raw);if(typeof text!=='string'||!text.trim()||text.length>6000)return json(400,{error:'invalid_input'});
     const value=await translate(text,abort.signal);if(!res.destroyed)json(200,value);
-  }catch{if(!res.destroyed)json(502,{error:'english_unavailable'});}
+  }catch(error){
+    const code=['translation_process_failed','translation_cancelled','translation_timeout','translation_invalid'].includes(error?.message)?error.message:'translation_failed';
+    // Diagnostic categories only: never log input, output, stderr or keys.
+    console.warn('english_renderer_failure',code);
+    if(!res.destroyed)json(502,{error:'english_unavailable',code});
+  }
   finally{busy=false;res.off('close',closed);}
 });
 server.listen(Number(process.env.PORT||3461),'0.0.0.0',()=>console.log('Isolated English renderer ready'));

@@ -24,8 +24,26 @@ export function englishSegments(value,{names=[]}={}) {
 }
 
 export async function renderEnglish({text,url,key,signal,fetcher=fetch}) {
-  const r=await fetcher(new URL('/render',url),{method:'POST',headers:{'Content-Type':'application/json','x-render-key':key},
-    body:JSON.stringify({text}),signal:AbortSignal.any([...(signal?[signal]:[]),AbortSignal.timeout(90000)])});
-  if(!r.ok)throw new Error('英文语音暂未生成，原回复已保留在记录中。');
-  return englishSegments(await r.json());
+  // One shared deadline, one presentation-only retry. The resident model is
+  // never called here, so retrying cannot generate a second dialogue turn.
+  const deadline=AbortSignal.any([...(signal?[signal]:[]),AbortSignal.timeout(90000)]);
+  for(let attempt=0;attempt<2;attempt++){
+    deadline.throwIfAborted();
+    const r=await fetcher(new URL('/render',url),{method:'POST',headers:{'Content-Type':'application/json','x-render-key':key},
+      body:JSON.stringify({text}),signal:deadline});
+    if(!r.ok){
+      if(attempt===0&&(r.status===429||r.status>=500)){
+        // Drain the small error response before reusing the connection.
+        await r.text();
+        await new Promise((resolve,reject)=>{
+          const stop=()=>{clearTimeout(timer);reject(deadline.reason);};
+          const timer=setTimeout(()=>{deadline.removeEventListener('abort',stop);resolve();},300);
+          deadline.addEventListener('abort',stop,{once:true});if(deadline.aborted)stop();
+        });continue;
+      }
+      throw new Error('英文语音暂未生成，原回复已保留在记录中。');
+    }
+    try{return englishSegments(await r.json());}
+    catch(error){if(attempt||deadline.aborted)throw error;}
+  }
 }

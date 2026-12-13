@@ -64,7 +64,7 @@ function receiveLive(value){
     // Show immediately, even if the whole short audio response has already
     // finished. Later speaking/listening transitions never erase this cue.
     waiting=null;caption(shown.en,shown.zh);appliedAlignment=0;applyAlignment();if(replyAudioAt!==null)playback.audioStart(replyAudioAt);else if(mode==='speaking')playback.start(performance.now());status('');
-  }else if(m.error){waiting=null;status(m.error);}else if(m.state==='pending'||m.renderState==='preparing'){const at=Date.parse(m.at);waiting={stage:m.stage,at:Number.isFinite(at)?at:Date.now()};showWait();}else waiting=null;
+  }else if(m.error){waiting=null;playback?.interrupt();caption('','');status(m.error);}else if(m.state==='pending'||m.renderState==='preparing'){const at=Date.parse(m.at);waiting={stage:m.stage,at:Number.isFinite(at)?at:Date.now()};showWait();}else waiting=null;
 }
 async function pollLive(generation){
   if(generation!==epoch||!callId)return;
