@@ -25,7 +25,7 @@ export class CallRecording{
   createPart(kind,stream){
     let recorder,last;for(const mimeType of recordingTypes[kind]){
       if(this.env.MediaRecorder.isTypeSupported&&!this.env.MediaRecorder.isTypeSupported(mimeType))continue;
-      try{recorder=new this.env.MediaRecorder(stream,{mimeType,audioBitsPerSecond:128000,...(kind==='video'?{videoBitsPerSecond:1100000}:{})});break;}catch(error){last=error;}
+      try{recorder=new this.env.MediaRecorder(stream,{mimeType,audioBitsPerSecond:128000,...(kind==='video'?{videoBitsPerSecond:4000000}:{})});break;}catch(error){last=error;}
     }
     if(!recorder)throw last||new Error('此浏览器没有可用的录制格式。');
     const part={recorder,chunks:[],bytes:0,partial:false,done:null,type:recorder.mimeType};
@@ -45,11 +45,11 @@ export class CallRecording{
     this.createPart('audio',new this.env.MediaStream(this.destination.stream.getAudioTracks()));
     this.active=true;
     try{
-      this.canvas=this.env.document.createElement('canvas');this.canvas.width=540;this.canvas.height=960;
+      this.canvas=this.env.document.createElement('canvas');this.canvas.width=1080;this.canvas.height=1920;
       if(!this.canvas.captureStream)throw new Error('canvas capture unsupported');
-      this.draw();this.canvasStream=this.canvas.captureStream(20);
+      this.draw();this.canvasStream=this.canvas.captureStream(30);
       this.createPart('video',new this.env.MediaStream([...this.canvasStream.getVideoTracks(),...this.destination.stream.getAudioTracks()]));
-      this.frames=this.env.setInterval(()=>this.draw(),50);
+      this.frames=this.env.setInterval(()=>this.draw(),1000/30);
     }catch{this.canvasStream?.getTracks().forEach(track=>track.stop());this.canvasStream=null;this.warn('这个浏览器暂时只能保存音频。');}
     this.onState({phase:'recording',video:!!this.parts.video});
   }
