@@ -1,0 +1,11 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="color-scheme" content="light dark"><title>Where is AnAn</title><link rel="stylesheet" href="/where-app/app.css"><script src="https://telegram.org/js/telegram-web-app.js"></script><script type="module" src="/where-app/app.js"></script></head>
+<body><main><header><span class="mark" aria-hidden="true">✦</span><p class="eyebrow">WHERE IS ANAN</p><h1>留一个小标记</h1><p class="intro">给此刻起个名字。</p></header>
+<form id="form"><section class="sheet"><div class="location"><span>这一次的位置</span><button id="locate" type="button">取一次位置 ↗</button></div><p class="hint" id="location-status" role="status">也可以直接手填，不必定位。</p>
+<label for="place">地点</label><input id="place" name="location_label" maxlength="120" placeholder="例如：图书馆附近" autocomplete="off">
+<label for="nickname">给这里起个名字 <span>选填</span></label><input id="nickname" name="nickname" maxlength="80" placeholder="靠窗那桌" autocomplete="off">
+<div class="rule"></div><label for="status">现在的状态 <span>选填</span></label><div class="choices" data-field="status"><button type="button" data-value="路上">路上</button><button type="button" data-value="忙一阵">忙一阵</button><button type="button" data-value="歇一会儿">歇一会儿</button></div><input id="status" name="status" maxlength="60" placeholder="或者自己写一句" autocomplete="off">
+<label for="mood">心情 <span>选填</span></label><input id="mood" name="mood" maxlength="120" placeholder="此刻的感觉" autocomplete="off">
+<label for="battery">手机电量 <span>选填</span></label><div class="battery"><input id="battery" name="battery_percent" type="number" inputmode="numeric" min="0" max="100" step="1" placeholder="—"><span>%</span></div></section>
+<p class="footnote">只在你点定位时取一次；点发送后才保存。</p><p id="error" class="error" role="alert"></p><button class="primary" id="preview" type="submit">看看这次的小标记</button></form>
+<section id="confirmation" hidden><div class="sheet"><p class="eyebrow">这一刻</p><pre id="card"></pre></div><p class="footnote">想改就回去改，准备好了再发送。</p><p id="send-error" class="error" role="alert"></p><button class="primary" id="send" type="button">✦ 发送标记</button><button class="secondary" id="edit" type="button">回去修改</button></section>
+<button class="quiet" id="cancel" type="button">取消这次标记</button><p id="saved" role="status" hidden></p></main></body></html>
