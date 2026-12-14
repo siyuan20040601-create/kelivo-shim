@@ -59,6 +59,7 @@ import { WhereStore, DEFAULT_WHERE_FILE } from "./where-store.js";
 import { createWhereTelegram } from "./where-telegram.js";
 import { whereMcpConfig, mountWhereMcp } from "./where-mcp.js";
 import { mountWhereApp, whereAppUrl } from "./where-app.js";
+import { PhoneBatteryStore, mountPhoneBattery } from "./phone-battery.js";
 
 // ⚠️ 必须在任何网络请求之前执行(2026-08-19 事故)
 // 这台容器**没有 IPv6 出口**(直连 telegram 的 v6 地址返回 ENETUNREACH),而解析结果里
@@ -99,6 +100,8 @@ const CLAUDE_BIN = process.env.CLAUDE_BIN || "claude";
 const MCP_CONFIG = process.env.MCP_CONFIG || ".mcp.json";
 const WHERE_OWNER_ID = Number(process.env.OWNER_TELEGRAM_USER_ID || 0);
 const WHERE_ON = process.env.WHERE_ENABLED !== "0" && Number.isSafeInteger(WHERE_OWNER_ID) && WHERE_OWNER_ID > 0 && !!(process.env.TG_BOT_TOKEN && SHIM_KEY);
+const BATTERY_WRITE_TOKEN = process.env.BATTERY_WRITE_TOKEN || "";
+const BATTERY_ON = WHERE_ON && BATTERY_WRITE_TOKEN.length >= 32;
 const WHERE_MCP_TOKEN = WHERE_ON ? randomUUID() : "";
 const WHERE_TIMEZONE = process.env.WHERE_TIMEZONE || process.env.TZ || "UTC";
 const WHERE_ICON = process.env.WHERE_ICON || "✦";
@@ -1818,10 +1821,15 @@ if (WHERE_ON) {
     WHERE_APP_URL = whereAppUrl(base);
   } catch { log("[where] invalid Mini App URL; native buttons remain available"); }
 }
+const batteryStore = BATTERY_ON ? new PhoneBatteryStore({ file: process.env.BATTERY_FILE || "/persona/phone-battery/latest.json" }) : null;
+const readPhoneBattery = BATTERY_ON ? () => batteryStore.read({ timeZone: WHERE_TIMEZONE }) : null;
+const batterySetupUrl = BATTERY_ON && WHERE_APP_URL ? new URL("/battery-setup", WHERE_APP_URL).href : "";
+if (batterySetupUrl) mountPhoneBattery(app, { store: batteryStore, token: BATTERY_WRITE_TOKEN, botToken: TG_TOKEN,
+  ownerId: WHERE_OWNER_ID, publicUrl: WHERE_APP_URL, log });
 const whereTelegram = WHERE_ON ? createWhereTelegram({ ownerId: WHERE_OWNER_ID, store: whereStore, api: tgApi,
-  timeZone: WHERE_TIMEZONE, icon: WHERE_ICON, appUrl: WHERE_APP_URL, log }) : null;
+  timeZone: WHERE_TIMEZONE, icon: WHERE_ICON, appUrl: WHERE_APP_URL, batterySetupUrl, readBattery: readPhoneBattery, log }) : null;
 if (WHERE_ON) {
-  mountWhereMcp(app, { token: WHERE_MCP_TOKEN, store: whereStore, timeZone: WHERE_TIMEZONE, log });
+  mountWhereMcp(app, { token: WHERE_MCP_TOKEN, store: whereStore, timeZone: WHERE_TIMEZONE, readBattery: readPhoneBattery, log });
   mountWhereApp(app, { store: whereStore, botToken: TG_TOKEN, ownerId: WHERE_OWNER_ID, api: tgApi,
     timeZone: WHERE_TIMEZONE, icon: WHERE_ICON, log });
   // Preserve the existing menu and commands; scope these commands to the owner.
@@ -1830,7 +1838,7 @@ if (WHERE_ON) {
     let existing = await tgApi("getMyCommands", { scope });
     if (!Array.isArray(existing.result) || !existing.result.length) existing = await tgApi("getMyCommands", {});
     const commands = Array.isArray(existing.result) ? existing.result.slice() : [];
-    for (const [command, description] of [["where", "留下我的标记"], ["where_recent", "查看最近两条标记"], ["cancel", "取消当前草稿"]]) {
+    for (const [command, description] of [["where", "留下我的标记"], ["where_recent", "查看最近两条标记"], ["cancel", "取消当前草稿"], ...(BATTERY_ON ? [["battery", "查看电量与自动同步设置"]] : [])]) {
       if (!commands.some(c => c.command === command)) commands.push({ command, description });
     }
     const result = await tgApi("setMyCommands", { scope, commands });

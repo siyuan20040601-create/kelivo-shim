@@ -3,7 +3,7 @@ import { validateCard, renderWhere } from './where-store.js';
 import { fetchWhereWeather, coarseLocation } from './where-weather.js';
 const labels = { location_label: '地点', nickname: '地点昵称', battery_percent: '电量', status: '状态', mood: '心情' };
 const TTL = 20 * 60e3;
-export function createWhereTelegram({ ownerId, store, api, timeZone = 'UTC', icon = '✦', appUrl = '', weather = fetchWhereWeather, now = Date.now, log = () => {} }) {
+export function createWhereTelegram({ ownerId, store, api, timeZone = 'UTC', icon = '✦', appUrl = '', batterySetupUrl = '', readBattery = null, weather = fetchWhereWeather, now = Date.now, log = () => {} }) {
   let draft = null;
   const ownMessage = m => Number.isSafeInteger(ownerId) && ownerId > 0 && m?.from?.id === ownerId && m?.chat?.type === 'private' && m.chat.id === ownerId;
   const active = () => { if (draft && now() - draft.createdAt > TTL) draft = null; return draft; };
@@ -14,6 +14,7 @@ export function createWhereTelegram({ ownerId, store, api, timeZone = 'UTC', ico
   };
   const keyboard = d => ({ inline_keyboard: [
     ...(appUrl ? [[{ text: icon + ' 打开小标记', web_app: { url: appUrl } }]] : []),
+    ...(batterySetupUrl ? [[{ text: '🔋 电量自动同步设置', web_app: { url: batterySetupUrl } }]] : []),
     [{ text: '📍 取一次位置', callback_data: `w:${d.id}:loc` }, { text: '地点', callback_data: `w:${d.id}:location_label` }],
     [{ text: '地点昵称', callback_data: `w:${d.id}:nickname` }, { text: '电量', callback_data: `w:${d.id}:battery_percent` }],
     [{ text: '状态', callback_data: `w:${d.id}:status` }, { text: '心情', callback_data: `w:${d.id}:mood` }],
@@ -30,7 +31,7 @@ export function createWhereTelegram({ ownerId, store, api, timeZone = 'UTC', ico
   const cancel = async () => { draft = null; await send('这次标记已取消。', { remove_keyboard: true }); };
   return {
     async message(m) {
-      const text = (m?.text || '').trim(), command = /^\/(where_recent|where|cancel)(?:@[a-zA-Z0-9_]+)?(?:\s|$)/.exec(text)?.[1];
+      const text = (m?.text || '').trim(), command = /^\/(where_recent|where|battery|cancel)(?:@[a-zA-Z0-9_]+)?(?:\s|$)/.exec(text)?.[1];
       const entry = text === icon + ' 留下我的标记';
       // Do not capture another feature's /cancel when no Where draft is open.
       if (command === 'cancel' && !active()) return false;
@@ -38,6 +39,13 @@ export function createWhereTelegram({ ownerId, store, api, timeZone = 'UTC', ico
       if (command === 'where' || entry) {
         draft = { id: randomUUID(), fields: {}, createdAt: now(), weather: null };
         await preview(draft); return true;
+      }
+      if (command === 'battery') {
+        const kb = batterySetupUrl ? { inline_keyboard: [[{ text: '🔋 电量自动同步设置', web_app: { url: batterySetupUrl } }]] } : undefined;
+        if (!readBattery) { await send('电量同步尚未启用。'); return true; }
+        try { const b = readBattery(); await send(b ? '最近同步的手机电量：' + b.battery_percent + '%\n同步时间：' + b.reported_local + ' · ' + timeZone + (b.is_stale ? '\n这次同步有些旧了，当前电量可能已变化。' : '') : '还没有同步电量。先打开下面的设置，配置一次快捷指令。', kb); }
+        catch { await send('电量暂时无法读取，请稍后再试。', kb); }
+        return true;
       }
       if (command === 'where_recent') {
         try {
