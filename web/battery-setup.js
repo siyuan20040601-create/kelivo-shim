@@ -1,0 +1,4 @@
+const tg=window.Telegram?.WebApp,$=id=>document.getElementById(id);tg?.ready();tg?.expand();
+try{if(!tg?.initData)throw new Error('请从 Telegram 里的「电量自动同步设置」按钮打开。');const r=await fetch('/battery-setup/api/config',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({initData:tg.initData})});const j=await r.json();if(!r.ok)throw new Error(j.error);$('url').value=j.write_url;$('auth').value='Bearer '+j.write_token;$('setup').hidden=false;$('state').textContent='身份已确认。下面的配置只对你显示。';}catch(e){$('state').textContent=e.message;}
+for(const button of document.querySelectorAll('[data-copy]'))button.addEventListener('click',async()=>{const field=$(button.dataset.copy);try{await navigator.clipboard.writeText(field.value);button.textContent='已复制';}catch{field.focus();field.select();button.textContent='请长按选中的文字复制';}});
+// No token in URLs, logs or browser storage.

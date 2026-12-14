@@ -45,7 +45,7 @@ test('original bot writes only on confirmation; same resident reads saved card t
   const probe = net.createServer(); await new Promise(r => probe.listen(0,'127.0.0.1',r)); const port = probe.address().port; await new Promise(r => probe.close(r));
   const base='http://127.0.0.1:'+port;
   const p=spawn(process.execPath,[path.join(root,'server.js')],{cwd:dir,env:{...process.env,PORT:String(port),SHIM_KEY:'test-key',
-    CLAUDE_BIN:cli,TG_BOT_TOKEN:'123:test-only-token',TG_CHAT_ID:'123',OWNER_TELEGRAM_USER_ID:'123',WHERE_ENABLED:'1',WHERE_FILE:path.join(dir,'where.json'),WHERE_TIMEZONE:'Asia/Ho_Chi_Minh',
+    CLAUDE_BIN:cli,TG_BOT_TOKEN:'123:test-only-token',TG_CHAT_ID:'123',OWNER_TELEGRAM_USER_ID:'123',BATTERY_WRITE_TOKEN:'battery-test-write-token-12345678901234567890',BATTERY_FILE:path.join(dir,'battery.json'),WHERE_ENABLED:'1',WHERE_FILE:path.join(dir,'where.json'),WHERE_TIMEZONE:'Asia/Ho_Chi_Minh',
     STICKER_APP_URL:'',NOTE_APP_URL:'',WHERE_APP_URL:'https://example.test/where-app',MCP_CONFIG:'.mcp.json',SHIM_SESSION_DIR:'',STICKER_TOOLS:'0',
     STICKER_REGISTRY:path.join(dir,'stickers.json'),STICKER_DIR:path.join(dir,'stickers'),COMPACT_HOOK:'0',TIME_STAMP:'0',BARK_KEY:'',STATUS_WRITE_TOKEN:'',
     TEST_EVENTS:eventsFile,TEST_CALLS:callsFile,TEST_INPUTS:inputsFile,NODE_OPTIONS:'--import='+preload},stdio:['ignore','pipe','pipe']});
@@ -66,8 +66,13 @@ test('original bot writes only on confirmation; same resident reads saved card t
   await until(()=>calls().some(c=>c.method==='editMessageText'&&c.payload.text.includes('假数据：窗边')));
   push(cb('send'));await until(()=>fs.existsSync(path.join(dir,'where.json')));
   assert.equal(fs.existsSync(inputsFile),false,'report does not invoke or alter model conversation');
+  const beforeCards=fs.readFileSync(path.join(dir,'where.json'),'utf8');
+  const battery=await fetch(base+'/phone-battery',{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer battery-test-write-token-12345678901234567890'},body:JSON.stringify({battery_percent:75})});
+  assert.equal(battery.status,200);assert.equal(fs.existsSync(inputsFile),false,'battery sync never invokes model');assert.equal(fs.readFileSync(path.join(dir,'where.json'),'utf8'),beforeCards);
+
   push(msg('普通聊天'));await until(()=>calls().some(c=>c.payload.text==='普通聊天收到'));
   push(msg('WHERE_READ'));await until(()=>calls().some(c=>c.payload.text?.includes('reported_at')&&c.payload.text?.includes('假数据：窗边')));
+  assert.ok(calls().some(c=>c.payload.text?.includes('phone_battery')&&c.payload.text?.includes('75')), 'same resident reads latest battery');
   const inputs=fs.readFileSync(inputsFile,'utf8').trim().split('\n').map(JSON.parse);
   assert.equal(inputs.length,2);assert.equal(inputs[0].pid,inputs[1].pid,'same resident process');
   const before=calls().length;push(msg('/where_recent',{from:{id:999},chat:{id:999,type:'private'}}));
