@@ -49,14 +49,17 @@ test('engine settings preserve the original voice identity and protect private c
 
 async function setup(residentReply=async()=> '自然回复。',renderReply=async({text})=>[{en:'An English reply.',zh:text}],options={}){
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'voice-engine-')),file=path.join(dir,'calls.json');let tokens=0;
-  const s=createVoiceService({...options,key:'existing-key',file,residentReply,renderReply,createToken:async()=>({token:'private-room-token',conversationId:'conv-'+(++tokens)})});
+  const tokenRequests=[];
+  const s=createVoiceService({...options,key:'existing-key',file,residentReply,renderReply,createToken:async request=>{
+    tokenRequests.push(request);return {token:'private-room-token',conversationId:'conv-'+(++tokens)};
+  }});
   s.server.listen(0,'127.0.0.1');await new Promise(r=>s.server.once('listening',r));const origin='http://127.0.0.1:'+s.server.address().port;let cookie='',csrf='';
   const req=(route,body,headers={})=>fetch(origin+'/call'+route,{method:body===undefined?'GET':'POST',redirect:'manual',headers:{Cookie:cookie,Origin:origin,'Content-Type':'application/json','x-call-csrf':csrf,...headers},...(body===undefined?{}:{body:JSON.stringify(body)})});
   const login=async()=>{const r=await req('/login',{key:'existing-key'});cookie=r.headers.get('set-cookie').split(';')[0];csrf=(await(await req('/api/state')).json()).csrf;return r;};
   const connect=async()=>{const r=await req('/api/connect',{});return r.json();};
   const socket=id=>({conversationId:id,isOpen:true,sent:[],closed:0,async sendResponse(text){this.sent.push(text);},close(){this.closed++;this.isOpen=false;}});
   const rpc=(name,args={},headers={})=>fetch(origin+'/call/internal/mcp',{method:'POST',headers:{Authorization:'Bearer private-control-key','Content-Type':'application/json',...headers},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}})});
-  return {...s,file,req,login,connect,socket,rpc,tokens:()=>tokens,close:async()=>{s.server.closeAllConnections();await new Promise(r=>s.server.close(r));fs.rmSync(dir,{recursive:true,force:true});}};
+  return {...s,file,req,login,connect,socket,rpc,tokenRequests,tokens:()=>tokens,close:async()=>{s.server.closeAllConnections();await new Promise(r=>s.server.close(r));fs.rmSync(dir,{recursive:true,force:true});}};
 }
 
 test('owner login and CSRF gate room tokens; reading pages and history makes no token/model requests',async()=>{
@@ -224,6 +227,7 @@ const toolValue=result=>{
 
 test('an invitation creates only one Telegram card and can be accepted only once by the owner',async()=>{
   const notices=[];
+  const opening={en:'Hey, I wanted to hear your voice.',zh:'嘿，想听听你的声音。'};
   const service=await setup(undefined,undefined,{...controlOptions,notifyInvite:async notification=>{
     notices.push(notification);
     return {ok:true,messageId:1};
@@ -231,22 +235,46 @@ test('an invitation creates only one Telegram card and can be accepted only once
   try{
     assert.equal((await service.rpc('invite_call',{}, {Authorization:'Bearer existing-key'})).status,403);
     assert.equal((await service.rpc('invite_call',{}, {Origin:'https://other.example'})).status,403);
-    const first=toolValue(await callTool(service,'invite_call',{note:'想聊两句。'}));
+    const first=toolValue(await callTool(service,'invite_call',{note:'想聊两句。',opening}));
     const again=toolValue(await callTool(service,'invite_call',{}));
     assert.equal(first.id,again.id);
     assert.equal(notices.length,1);
     assert.equal(notices[0].url,'https://example.test/call?invite='+first.id);
+    assert.equal(notices[0].opening,undefined);
     assert.equal(service.tokens(),0);
     assert.equal((await service.req('/api/invitations/'+first.id)).status,401);
     const login=await service.req('/login',{key:'existing-key',invite:first.id});
     assert.equal(login.headers.get('location'),'/call?invite='+first.id);
     await service.login();
-    assert.equal((await(await service.req('/api/invitations/'+first.id)).json()).state,'ringing');
+    const preview=await(await service.req('/api/invitations/'+first.id)).json();
+    assert.equal(preview.state,'ringing');assert.equal(preview.opening,undefined);
     const accepted=await service.req('/api/connect',{invitationId:first.id});
     assert.equal(accepted.status,200);
-    await service.req('/api/end',{callId:(await accepted.json()).callId});
+    const joined=await accepted.json();
+    assert.deepEqual(joined.opening,opening);
+    assert.deepEqual(service.tokenRequests,[{firstMessage:true}]);
+    await service.req('/api/end',{callId:joined.callId});
     assert.equal((await service.req('/api/connect',{invitationId:first.id})).status,409);
     assert.equal(service.tokens(),1);
+    const outgoing=await service.connect();
+    assert.equal(outgoing.opening,undefined);
+    assert.deepEqual(service.tokenRequests,[{firstMessage:true},{firstMessage:false}]);
+  }finally{await service.close();}
+});
+
+test('an invalid greeting does not notify and older invitations get a short greeting on acceptance',async()=>{
+  let sent=0;
+  const service=await setup(undefined,undefined,{...controlOptions,notifyInvite:async()=>({ok:!!++sent})});
+  try{
+    const rejected=await callTool(service,'invite_call',{opening:{en:'',zh:'你好。'}});
+    assert.equal(rejected.isError,true);
+    assert.equal(sent,0);
+    const invitation=toolValue(await callTool(service,'invite_call'));
+    await service.login();
+    const response=await service.req('/api/connect',{invitationId:invitation.id});
+    assert.equal(response.status,200);
+    assert.match((await response.json()).opening.en,/glad you picked up/);
+    assert.deepEqual(service.tokenRequests,[{firstMessage:true}]);
   }finally{await service.close();}
 });
 

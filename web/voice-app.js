@@ -126,8 +126,13 @@ async function start(){
     const permission=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true},video:false});permission.getTracks().forEach(t=>t.stop());if(generation!==epoch)return;
     const state=await api('state');csrf=state.csrf;if(generation!==epoch)return;status('正在接通…');issued=await api('connect',invitationId?{invitationId}:{});invitationId=null;endPlayback.reset();endAcknowledging=false;callId=issued.callId;liveRevision='';liveSequence=-1;liveId=null;mode='listening';resetCues();
     if(generation!==epoch){await api('end',{callId:issued.callId});return;}
+    // Prepare the subtitle before starting WebRTC: the provider can begin
+    // the greeting immediately, even before the normal transcript stream.
+    const opening=issued.opening;
+    if(opening){caption('','');playback=new CaptionPlayback([opening],issued.speed,captionAudio);}
     const c=await Conversation.startSession({conversationToken:issued.token,connectionType:'webrtc',workletPaths:{rawAudioProcessor:'/call/raw-audio-processor.js'},
-      onConnect(){if(generation!==epoch)return;started=Date.now();$('timer').textContent='00:00';$('connect').hidden=true;$('hangup').hidden=false;$('microphone').disabled=false;$('speaker').disabled=false;$('record-option').hidden=true;$('connection').textContent='已接通。英文语音，中文字幕。';caption("I'm listening.",'你说，我在听。');status('');try{recording?.start();}catch{const failed=recording;recording=null;void failed?.finish();$('record-state').textContent='内置录制没有启动，通话可以继续。';}watchLive(generation);},
+      ...(opening?{overrides:{agent:{firstMessage:opening.en}}}:{}),
+      onConnect(){if(generation!==epoch)return;started=Date.now();$('timer').textContent='00:00';$('connect').hidden=true;$('hangup').hidden=false;$('microphone').disabled=false;$('speaker').disabled=false;$('record-option').hidden=true;$('connection').textContent='已接通。英文语音，中文字幕。';if(!opening)caption("I'm listening.",'你说，我在听。');status('');try{recording?.start();}catch{const failed=recording;recording=null;void failed?.finish();$('record-state').textContent='内置录制没有启动，通话可以继续。';}watchLive(generation);},
       onDisconnect(details){if(generation===epoch)void end(details.reason==='error'?'声音连接中断，你的发言已保留在通话记录里。':waiting?'等待回复时连接结束，你的发言已保留。':'通话已结束。',details.reason==='error'?'provider-error':'provider-ended');},
       onError(){if(generation===epoch)status('声音连接中断，请重新接通。');},
       onMessage({role,message,event_id}){if(generation!==epoch)return;if(role==='user'){startCaptionTurn(message);$('transcript').textContent=subtitleNames(message);status('正在回应…');}else{endPlayback.response(message);agentText=message;if(providerEvent!==event_id)appliedAlignment=0;providerEvent=event_id;applyAlignment();if(/\p{Script=Han}/u.test(message.replace(/张思源/g,'')))status('英文语音暂未准备好。');}},

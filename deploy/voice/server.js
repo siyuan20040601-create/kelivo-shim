@@ -14,10 +14,10 @@ const residentReply=createResidentVoiceAdapter({upstream:config.upstream,key:con
 const {server,callbacks}=createVoiceService({key:config.shimKey,name:config.name,captionNames:config.captionNames||[],file:process.env.CALL_HISTORY_FILE||'/data/voice-calls.json',residentReply,
   controlKey:config.callControlKey,publicUrl:config.callPublicUrl,notifyInvite:telegramCallNotifier(config.telegram),
   renderReply:args=>renderEnglish({...args,url:config.translationUrl,key:config.translationKey}),
-  async createToken(){
+  async createToken({firstMessage=false}={}){
     const voice=await currentVoice({upstream:config.upstream,key:config.shimKey});
     const settings=engineSettings({wsUrl:config.wsUrl,voice});
-    await client.speechEngine.update(config.engineId,{tts:settings.tts,turn:settings.turn,cascadeTimeoutSeconds:settings.cascadeTimeoutSeconds});
+    await client.speechEngine.update(config.engineId,{tts:settings.tts,turn:settings.turn,cascadeTimeoutSeconds:settings.cascadeTimeoutSeconds,overrides:{...settings.overrides,firstMessage}});
     const token=await client.conversationalAi.conversations.getWebrtcToken({agentId:config.engineId});
     return {...token,speed:voice.speed||1};
   },

@@ -1,12 +1,25 @@
 import {randomUUID} from 'node:crypto';
+import {englishSegments} from './voice-english.js';
 
 const uuid=value=>typeof value==='string'&&/^[a-f0-9-]{36}$/i.test(value);
 const fail=message=>{throw new Error(message);};
 const view=i=>({id:i.id,state:i.state,note:i.note,created:i.created,expires:i.expires});
+const defaultOpening={en:'Hey, I’m glad you picked up.',zh:'嘿，很高兴你接了电话。'};
+
+function validateOpening(opening,names){
+  if(!opening||typeof opening!=='object'||Array.isArray(opening)
+    ||Object.keys(opening).some(key=>key!=='en'&&key!=='zh'))fail('请给一句英文开场白和它的中文字幕。');
+  const {en,zh}=opening;
+  if(typeof en!=='string'||typeof zh!=='string'||en.length>160||zh.length>100||/[<>\r\n]/.test(en+zh)){
+    fail('开场白请保持简短，只填一句纯文字。');
+  }
+  try{return englishSegments([opening],{names})[0];}
+  catch{fail('请给一句英文开场白和它的中文字幕。');}
+}
 
 // No user transcript, farewell keyword or model prose can trigger an action.
 // Only authenticated MCP calls create invitations or arm a particular reply.
-export function createCallControls({store,save,active,notifyInvite,publicUrl,name,now=Date.now}){
+export function createCallControls({store,save,active,notifyInvite,publicUrl,name,captionNames=[],now=Date.now}){
   store.invitations??=[];
   if(!Array.isArray(store.invitations))throw new Error('Invalid call invitations');
   let inviting=false;
@@ -28,8 +41,9 @@ export function createCallControls({store,save,active,notifyInvite,publicUrl,nam
   return {
     status,
     invitation(id){if(!uuid(id))return null;const i=lookup(id);return i?view(i):null;},
-    async invite({note}={}){
+    async invite({note,opening}={}){
       if(note!==undefined&&(typeof note!=='string'||[...note].length>160))fail('来电留言请保持在160字以内。');
+      const line=opening===undefined?null:validateOpening(opening,captionNames);
       if(active())fail('已经在通话中，请继续当前通话。');
       const existing=pending();if(existing)return {sent:existing.state==='ringing',reused:true,...view(existing)};
       if(inviting)fail('正在发送邀请，请勿重复调用。');
@@ -38,7 +52,7 @@ export function createCallControls({store,save,active,notifyInvite,publicUrl,nam
       if(history.some(i=>now()-Date.parse(i.created)<60000))fail('刚刚已经邀请过，请等她选择，不要连续呼叫。');
       if(history.filter(i=>now()-Date.parse(i.created)<86400000).length>=10)fail('今天的来电邀请已达上限，请直接聊天。');
       const base=new URL('/call',publicUrl);if(base.protocol!=='https:')fail('来电页面需要HTTPS。');
-      const i={id:randomUUID(),state:'sending',note:(note||'').trim(),created:new Date(now()).toISOString(),expires:new Date(now()+5*60000).toISOString()};
+      const i={id:randomUUID(),state:'sending',note:(note||'').trim(),opening:line,created:new Date(now()).toISOString(),expires:new Date(now()+5*60000).toISOString()};
       history.push(i);save();inviting=true;
       try{
         base.searchParams.set('invite',i.id);
@@ -56,6 +70,7 @@ export function createCallControls({store,save,active,notifyInvite,publicUrl,nam
       i.state='accepted';i.callId=callId;i.accepted=new Date(now()).toISOString();save();
     },
     canAccept(id){return lookup(id)?.state==='ringing';},
+    openingFor(id){const i=lookup(id);return i?.state==='ringing'?(i.opening||defaultOpening):null;},
     decline(id){const i=lookup(id);if(!i)fail('找不到这条来电邀请。');
       if(i.state==='ringing'){i.state='declined';i.declined=new Date(now()).toISOString();save();}
       return view(i);
@@ -81,7 +96,11 @@ export function createCallControls({store,save,active,notifyInvite,publicUrl,nam
 
 const tools=[
   {name:'call_status',description:'查看现在是否正在和她通话、当前callId和turnId，以及待接来电。只在需要发起来电或主动挂断时查一次；不返回聊天内容，不要轮询。',inputSchema:{type:'object',properties:{},additionalProperties:false}},
-  {name:'invite_call',description:'你想和她说话时，可以自主发一张Telegram来电邀请。她自己选择接听或暂不接听，接听后仍使用现在的网页和原音色。5分钟有效；不代表已经接通。没人接就继续正常聊天，不要反复邀请。note可留一句简短留言，不要填隐私或工具参数。',inputSchema:{type:'object',properties:{note:{type:'string',maxLength:160}},additionalProperties:false}},
+  {name:'invite_call',description:'你想和她说话时，可以自主发一张Telegram来电邀请。她接听后，你会先用原音色说你写的opening.en，网页同时显示opening.zh。请自己写一句贴合当下的英文开场白和中文翻译。note是可选的Telegram留言。邀请5分钟有效，发出并不代表接通。没人接就继续正常聊天，不要反复邀请。',
+    inputSchema:{type:'object',properties:{
+      note:{type:'string',maxLength:160},
+      opening:{type:'object',description:'她接听后你说的第一句。',properties:{en:{type:'string',maxLength:160},zh:{type:'string',maxLength:100}},required:['en','zh'],additionalProperties:false},
+    },additionalProperties:false}},
   {name:'end_call',description:'你明确决定结束本次通话时使用。先call_status取得准确callId和turnId，再调用；随后正常说完本轮告别。页面会等最后一句语音播完再挂断。她继续开口会取消挂断。不得仅凭转写里的晚安/再见或推测她睡着就调用；尤其她已指出转写有误时不要当作告别。',inputSchema:{type:'object',properties:{callId:{type:'string'},turnId:{type:'string'}},required:['callId','turnId'],additionalProperties:false}},
 ];
 

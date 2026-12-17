@@ -20,7 +20,7 @@ export function createVoiceService({key,file,name='通话',captionNames=[],creat
   const publish=c=>{const streams=captionStreams.get(c.id);if(!streams)return;const value=liveState(c);for(const stream of streams){if(stream.revision!==value.revision&&!stream.res.destroyed){stream.res.write('data: '+JSON.stringify(value)+'\n\n');stream.revision=value.revision;}if(c.ended)stream.res.end();}};
   const save=()=>{atomicWrite(file,JSON.stringify(store)+'\n');liveSequence++;for(const c of store.calls)publish(c);};save();
   const active=()=>store.calls.find(c=>!c.ended&&now()-Date.parse(c.started)<31*60000);
-  const controls=createCallControls({store,save,active,notifyInvite,publicUrl,name,now});
+  const controls=createCallControls({store,save,active,notifyInvite,publicUrl,name,captionNames,now});
   const end=(c,reason='manual')=>{if(c){c.ended||=new Date(now()).toISOString();c.endReason||=reason;sockets.get(c.conversationId)?.close();sockets.delete(c.conversationId);save();}};
   const json=(res,status,data)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8'});res.end(JSON.stringify(data));};
   const body=async req=>{let size=0,parts=[];for await(const p of req){size+=p.length;if(size>8000)throw new Error('body too large');parts.push(p);}const s=Buffer.concat(parts).toString();return req.headers['content-type']?.includes('application/json')?JSON.parse(s||'{}'):Object.fromEntries(new URLSearchParams(s));};
@@ -79,18 +79,19 @@ export function createVoiceService({key,file,name='通话',captionNames=[],creat
       }
       if(route==='/call/api/connect'&&req.method==='POST'){
         const input=await body(req);
-        if(input.invitationId&&!controls.canAccept(input.invitationId))return json(res,409,{error:'这条来电邀请已失效，你可以直接拨回。'});
+        const opening=input.invitationId?controls.openingFor(input.invitationId):null;
+        if(input.invitationId&&!opening)return json(res,409,{error:'这条来电邀请已失效，你可以直接拨回。'});
         if(issuing||active())return json(res,409,{error:'已有通话正在进行，请先挂断。'});
         session.starts=(session.starts||[]).filter(t=>t>now()-60000);
         if(session.starts.length>=4)return json(res,429,{error:'接通有些频繁，请稍后再试。'});
         if(store.calls.length>=1000||JSON.stringify(store).length>12000000)return json(res,409,{error:'通话记录已满，请先整理。'});
         issuing=true;session.starts.push(now());
         try{
-          const t=await createToken();if(!t.token||!t.conversationId)throw new Error('Invalid provider token response');
+          const t=await createToken({firstMessage:!!opening});if(!t.token||!t.conversationId)throw new Error('Invalid provider token response');
           const c={id:randomUUID(),conversationId:t.conversationId,speed:Number(t.speed)||1,started:new Date(now()).toISOString(),ended:null,messages:[]};
           if(input.invitationId&&!controls.canAccept(input.invitationId))return json(res,409,{error:'这条来电邀请已失效，你可以直接拨回。'});
           if(input.invitationId)controls.accept(input.invitationId,c.id);store.calls.push(c);save();
-          return json(res,200,{token:t.token,callId:c.id});
+          return json(res,200,{token:t.token,callId:c.id,...(opening?{opening,speed:c.speed}:{})});
         }catch{return json(res,502,{error:'语音服务暂时未接通，请稍后再试。'});}finally{issuing=false;}
       }
       if(route==='/call/api/end'&&req.method==='POST'){const b=await body(req),c=store.calls.find(c=>c.id===b.callId);const reason=['manual','page-hidden','page-unloaded','client-error','provider-ended','provider-error','agent-ended'].includes(b.reason)?b.reason:'manual';if(c&&!c.ended&&reason==='agent-ended')return json(res,409,{error:'请先确认最后一句已播完。'});if(c)c.clientEndReason=reason;end(c,reason);return json(res,200,{ok:true});}
