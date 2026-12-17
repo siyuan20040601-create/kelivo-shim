@@ -1,6 +1,6 @@
 import {Conversation} from '../deploy/voice/node_modules/@elevenlabs/client/dist/platform/web/index.js';
 import {EndAfterPlayback} from './voice-call-control.js';
-import {CaptionPlayback} from './voice-captions.js';
+import {CaptionAudioClock,CaptionPlayback} from './voice-captions.js';
 import {subtitleNames} from '../voice-english.js';
 import {VoiceMotion,pcm16Level} from './voice-visualizer.js';
 import {loadRawAudioProcessor} from '../deploy/voice/node_modules/@elevenlabs/client/dist/platform/web/rawAudioProcessor.generated.js';
@@ -10,7 +10,8 @@ import {CallRecording,localRecording} from './voice-recording.js';
 const $=id=>document.getElementById(id),preview=location.pathname.endsWith('/preview');
 let csrf='',conversation=null,callId=null,started=0,epoch=0,connecting=false,micMuted=false,soundMuted=false,mode='listening';
 let liveTimer=null,liveStream=null,liveRevision='',liveSequence=-1,liveId=null,renderedId=null,playback=null,shown=null,agentText='',providerEvent=null,appliedAlignment=0,alignments=new Map();
-const motion=new VoiceMotion();let outputAt=-Infinity,outputLevel=0,replyAudioAt=null,demoAudio=null;
+const motion=new VoiceMotion();let outputAt=-Infinity,outputLevel=0,demoAudio=null;
+let captionAudio=new CaptionAudioClock(),captionTurn=null;
 let waiting=null;
 const endPlayback=new EndAfterPlayback();
 let invitationId=new URLSearchParams(location.search).get('invite'),endAcknowledging=false;
@@ -18,8 +19,20 @@ let recording=null,savedRecording=null,finishingRecording=false,saveUrls=[];
 // Tap only the remote track. The SDK microphone stays exclusively in the
 // conversation and never connects to either recording encoder.
 class RecordingAudioAdapter extends WebAudioAdapter{
-  constructor(){super();this.recording=recording;}
+  constructor(){super();this.recording=recording;this.epoch=epoch;}
   async attachRemoteTrack(track,device){await super.attachRemoteTrack(track,device);try{this.recording?.addTrack('remote',track.mediaStreamTrack);}catch{this.recording?.warn('张辰的声音录制未接上，请保留页面。');}}
+  setupOutputAnalysis(track,format,onAudioData,workletPaths){
+    return super.setupOutputAnalysis(track,format,(data,peak)=>{
+      if(this.epoch===epoch&&format.format==='pcm'&&format.sampleRate>0){
+        const samples=new Int16Array(data);
+        let square=0;
+        for(let i=0;i<samples.length;i+=4)square+=(samples[i]/32768)**2;
+        const audible=square>Math.ceil(samples.length/4)*.003**2;
+        captionAudio.sample(samples.length*1000/format.sampleRate,audible);
+      }
+      onAudioData(data,peak);
+    },workletPaths);
+  }
 }
 setWebRTCAudioAdapterFactory(()=>new RecordingAudioAdapter());
 function recordingSnapshot(){return {name:$('name').textContent,en:$('spoken').textContent,zh:$('subtitle').textContent,level:motion.level,micMuted,soundMuted,status:$('status').textContent};}
@@ -48,11 +61,28 @@ function showRecording(){
 const status=text=>{$('status').textContent=text;};
 const caption=(en,zh)=>{$('spoken').textContent=en;$('subtitle').textContent=subtitleNames(zh);};
 async function api(route,body){const r=await fetch('/call/api/'+route,{method:body===undefined?'GET':'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','x-call-csrf':csrf},...(body===undefined?{}:{body:JSON.stringify(body)})});const j=await r.json();if(!r.ok){if(r.status===401)location.reload();throw new Error(j.error||'通话暂未接通，请稍后再试。');}return j;}
-function resetCues(){playback=null;shown=null;renderedId=null;agentText='';providerEvent=null;appliedAlignment=0;alignments.clear();replyAudioAt=null;outputAt=-Infinity;outputLevel=0;motion.reset();}
+function resetCues(){playback=null;shown=null;renderedId=null;agentText='';providerEvent=null;appliedAlignment=0;alignments.clear();captionAudio=new CaptionAudioClock();captionTurn=null;outputAt=-Infinity;outputLevel=0;motion.reset();}
 function idle(){endPlayback.reset();endAcknowledging=false;document.body.classList.remove('speaking','recording','voicing');document.documentElement.style.setProperty('--level','0');$('hangup').hidden=true;$('connect').hidden=false;$('connect').disabled=false;$('connect').setAttribute('aria-label','重新接通');$('microphone').disabled=true;$('speaker').disabled=true;$('connection').textContent='通话已结束';connecting=false;waiting=null;clearTimeout(liveTimer);liveTimer=null;liveStream?.close();liveStream=null;resetCues();}
 async function end(reason='通话已结束。',code='manual'){if(!callId&&!conversation&&!connecting&&!demoAudio)return;epoch++;const c=conversation,id=callId,demo=demoAudio,current=recording;conversation=null;callId=null;demoAudio=null;recording=null;const saving=finishRecording(current,code!=='page-unloaded');idle();$('record-option').hidden=false;$('connect').disabled=finishingRecording;caption(code==='manual'?'Talk soon.':'Connection ended.',reason);status('');await Promise.allSettled([saving,c?.endSession(),demo?.close(),id?api('end',{callId:id,reason:code}):Promise.resolve()]);}
 function showWait(){if(!waiting)return;const seconds=Math.max(0,Math.floor((Date.now()-waiting.at)/1000));const label=waiting.stage==='english'?'正在准备英文语音':waiting.stage==='queued'?'上一句还在处理':'正在等张辰回复';status(label+(seconds>=8?' · '+seconds+' 秒':'…'));}
-function applyAlignment(){const chunks=alignments.get(providerEvent)||[];while(playback&&appliedAlignment<chunks.length)playback.addAlignment(chunks[appliedAlignment++]);}
+const normalizedLine=text=>text.replace(/\s+/g,' ').trim();
+function startCaptionTurn(text,liveMessageId=null){
+  const input=normalizedLine(text);
+  // The transcript and subtitle stream can reach the browser in either order.
+  if(captionTurn?.input===input&&((liveMessageId&&!captionTurn.id)||(!liveMessageId&&!captionTurn.fromProvider))){
+    if(liveMessageId)captionTurn.id=liveMessageId;
+    else captionTurn.fromProvider=true;
+    return;
+  }
+  playback?.interrupt();
+  captionAudio=new CaptionAudioClock();
+  captionTurn={input,id:liveMessageId,fromProvider:!liveMessageId};
+}
+function applyAlignment(){
+  if(!playback||normalizedLine(agentText)!==normalizedLine(playback.timeline.text))return;
+  const chunks=alignments.get(providerEvent)||[];
+  while(appliedAlignment<chunks.length)playback.addAlignment(chunks[appliedAlignment++]);
+}
 function receiveLive(value){
   if(value.unchanged||value.sequence<liveSequence)return;
   liveSequence=value.sequence;liveRevision=value.revision;
@@ -60,14 +90,14 @@ function receiveLive(value){
   const m=value.message;if(!m)return;endPlayback.update(value.agentEnd,m);
   $('transcript').textContent=subtitleNames(m.text);
   if(m.id!==liveId){liveId=m.id;playback?.interrupt();
-    const sameAudio=m.renderState==='ready'&&agentText===m.segments.map(s=>s.en).join(' ');
-    if(!sameAudio){agentText='';providerEvent=null;appliedAlignment=0;alignments.clear();replyAudioAt=null;}
+    startCaptionTurn(m.text,m.id);
+    const sameAudio=m.renderState==='ready'&&normalizedLine(agentText)===m.segments.map(s=>s.en).join(' ');
+    if(!sameAudio){agentText='';providerEvent=null;appliedAlignment=0;alignments.clear();}
   }
   if(m.renderState==='ready'&&m.segments.length&&renderedId!==m.id){
-    renderedId=m.id;playback=new CaptionPlayback(m.segments,value.speed,performance.now());shown=playback.cue(performance.now());
-    // Show immediately, even if the whole short audio response has already
-    // finished. Later speaking/listening transitions never erase this cue.
-    waiting=null;caption(shown.en,shown.zh);appliedAlignment=0;applyAlignment();if(replyAudioAt!==null)playback.audioStart(replyAudioAt);else if(mode==='speaking')playback.start(performance.now());status('');
+    renderedId=m.id;playback=new CaptionPlayback(m.segments,value.speed,captionAudio);
+    waiting=null;appliedAlignment=0;applyAlignment();
+    if(captionAudio.started)status('');
   }else if(m.error){waiting=null;playback?.interrupt();caption('','');status(m.error);}else if(m.state==='pending'||m.renderState==='preparing'){const at=Date.parse(m.at);waiting={stage:m.stage,at:Number.isFinite(at)?at:Date.now()};showWait();}else waiting=null;
 }
 async function pollLive(generation){
@@ -100,9 +130,9 @@ async function start(){
       onConnect(){if(generation!==epoch)return;started=Date.now();$('timer').textContent='00:00';$('connect').hidden=true;$('hangup').hidden=false;$('microphone').disabled=false;$('speaker').disabled=false;$('record-option').hidden=true;$('connection').textContent='已接通。英文语音，中文字幕。';caption("I'm listening.",'你说，我在听。');status('');try{recording?.start();}catch{const failed=recording;recording=null;void failed?.finish();$('record-state').textContent='内置录制没有启动，通话可以继续。';}watchLive(generation);},
       onDisconnect(details){if(generation===epoch)void end(details.reason==='error'?'声音连接中断，你的发言已保留在通话记录里。':waiting?'等待回复时连接结束，你的发言已保留。':'通话已结束。',details.reason==='error'?'provider-error':'provider-ended');},
       onError(){if(generation===epoch)status('声音连接中断，请重新接通。');},
-      onMessage({role,message,event_id}){if(generation!==epoch)return;if(role==='user'){$('transcript').textContent=subtitleNames(message);status('正在回应…');}else{endPlayback.response(message);agentText=message;providerEvent=event_id;applyAlignment();if(/\p{Script=Han}/u.test(message.replace(/张思源/g,'')))status('英文语音暂未准备好。');}},
-      onAudio(data){if(generation!==epoch)return;outputLevel=pcm16Level(data);outputAt=performance.now();endPlayback.sample(outputAt,outputLevel>.003);if(outputLevel>.003&&replyAudioAt===null){replyAudioAt=outputAt;playback?.audioStart(replyAudioAt);}playback?.audioSample(outputAt,outputLevel>.003);},
-      onModeChange({mode:next}){if(generation!==epoch)return;endPlayback.mode(next,performance.now());mode=next;document.body.classList.toggle('speaking',next==='speaking');if(next==='speaking'){playback?.start(performance.now());status('');}else{status(micMuted?'麦克风已暂停':'');}},
+      onMessage({role,message,event_id}){if(generation!==epoch)return;if(role==='user'){startCaptionTurn(message);$('transcript').textContent=subtitleNames(message);status('正在回应…');}else{endPlayback.response(message);agentText=message;if(providerEvent!==event_id)appliedAlignment=0;providerEvent=event_id;applyAlignment();if(/\p{Script=Han}/u.test(message.replace(/张思源/g,'')))status('英文语音暂未准备好。');}},
+      onAudio(data){if(generation!==epoch)return;outputLevel=pcm16Level(data);outputAt=performance.now();endPlayback.sample(outputAt,outputLevel>.003);},
+      onModeChange({mode:next}){if(generation!==epoch)return;endPlayback.mode(next,performance.now());mode=next;document.body.classList.toggle('speaking',next==='speaking');status(next==='listening'&&micMuted?'麦克风已暂停':'');},
       onVadScore({vadScore}){if(generation===epoch&&!micMuted)document.body.classList.toggle('recording',vadScore>.4&&mode!=='speaking');},
       onInterruption(){if(generation===epoch){endPlayback.interrupted();const target=endPlayback.target;if(target)void api('playback-complete',{callId,requestId:target.id,turnId:target.turnId,interrupted:true}).catch(()=>{});playback?.interrupt();status('');}},
       onIncomingEvent(event){if(generation!==epoch)return;if(event.type==='tentative_user_transcript'){const t=event.tentative_user_transcription_event?.user_transcript;if(t)$('transcript').textContent=subtitleNames(t);}
@@ -143,7 +173,7 @@ async function acknowledgePlayback(proof){
 function animate(){const now=performance.now();let raw=0;if((conversation||demoAudio)&&!soundMuted){try{const value=conversation?.getOutputVolume();if(Number.isFinite(value))raw=value;}catch{}if(now-outputAt<150)raw=Math.max(raw,outputLevel);}
   const level=motion.sample(raw,now);document.documentElement.style.setProperty('--level',String(level));document.body.classList.toggle('voicing',level>.025);
   const endProof=endPlayback.ready(now,alignments.get(providerEvent));if(endProof)void acknowledgePlayback(endProof);
-  if(playback){const cue=playback.cue(now);if(cue&&cue!==shown){shown=cue;caption(cue.en,cue.zh);}}requestAnimationFrame(animate);}requestAnimationFrame(animate);
+  if(playback){const cue=playback.cue();if(cue&&cue!==shown){shown=cue;caption(cue.en,cue.zh);}}requestAnimationFrame(animate);}requestAnimationFrame(animate);
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&(conversation||connecting||demoAudio))void end('页面切到后台，通话已挂断。','page-hidden');});
 window.addEventListener('pagehide',()=>{void recording?.finish();conversation?.endSession();demoAudio?.close();if(callId)fetch('/call/api/end',{method:'POST',credentials:'same-origin',keepalive:true,headers:{'Content-Type':'application/json','x-call-csrf':csrf},body:JSON.stringify({callId,reason:'page-unloaded'})}).catch(()=>{});});
 window.addEventListener('beforeunload',event=>{if(recording||finishingRecording){event.preventDefault();event.returnValue='';}});

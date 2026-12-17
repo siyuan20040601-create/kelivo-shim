@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {englishSegments,renderEnglish,subtitleNames} from '../voice-english.js';
-import {CaptionTimeline,CaptionPlayback,groupCaptionSegments} from '../web/voice-captions.js';
+import {CaptionTimeline,CaptionAudioClock,CaptionPlayback,groupCaptionSegments} from '../web/voice-captions.js';
 
 test('English-only spoken text is validated independently of Chinese subtitles',()=>{
   assert.deepEqual(englishSegments({segments:[{en:' I am here. ',zh:' 我在。 '}]}),[{en:'I am here.',zh:'我在。'}]);
@@ -40,57 +40,79 @@ test('tiny fragments are grouped without changing the spoken English or original
 });
 
 const readable=[{en:'The first line stays readable.',zh:'第一句看得清楚。'},{en:'Then this line follows naturally.',zh:'然后自然到下一句。'},{en:'I am still right here.',zh:'我还在这里。'}];
-test('late captions begin at the first grouped cue and keep the final cue',()=>{
-  const segments=readable;
-  const p=new CaptionPlayback(segments,1,10000);
-  // The short audio has already returned to listening: no start callback.
-  assert.deepEqual(p.cue(10000),segments[0]);assert.deepEqual(p.cue(11950),segments[0]);
-  assert.deepEqual(p.cue(12300),segments[1]);assert.deepEqual(p.cue(13000),segments[1]);
-  assert.deepEqual(p.cue(14100),segments[2]);assert.deepEqual(p.cue(100000),segments[2]);
+function alignment(text,duration) {
+  const chars=[...text];
+  const step=duration/chars.length;
+  return {chars,char_start_times_ms:chars.map((_,i)=>i*step),char_durations_ms:chars.map(()=>step)};
+}
+
+test('prepared subtitles wait for audible remote audio, regardless of silence or elapsed wall time',()=>{
+  const clock=new CaptionAudioClock();
+  const playback=new CaptionPlayback(readable,1,clock);
+  playback.addAlignment(alignment(readable[0].en+' ',1500));
+  playback.addAlignment(alignment(readable[1].en+' ',1500));
+  clock.sample(8000,false);
+  assert.equal(playback.cue(),null);
+  clock.sample(50,true);
+  assert.equal(playback.cue().en,readable[0].en);
+  assert.equal(playback.cue().en,readable[0].en);
 });
 
-test('chunk transitions and late alignment cannot rewind captions or flash through skipped cues',()=>{
-  const segments=readable;
-  const p=new CaptionPlayback(segments,1,0);p.start(0);
-  assert.deepEqual(p.cue(2000),segments[1]);p.start(2100);p.start(2200);
-  assert.deepEqual(p.cue(3000),segments[1]);assert.deepEqual(p.cue(4000),segments[2]);
-  const delayed=new CaptionPlayback(segments,1,0);delayed.start(0);
-  assert.deepEqual(delayed.cue(20000),segments[1]);assert.deepEqual(delayed.cue(20001),segments[1]);
-  assert.deepEqual(delayed.cue(21000),segments[2]);
-  p.interrupt();assert.deepEqual(p.cue(30000),segments[2]);
+test('the next cue stays hidden while the remote track is silent, even when its timing arrived early',()=>{
+  const clock=new CaptionAudioClock();
+  const playback=new CaptionPlayback(readable,1,clock);
+  playback.addAlignment(alignment(readable[0].en+' ',1500));
+  playback.addAlignment(alignment(readable[1].en+' ',1500));
+  clock.sample(950,true);
+  assert.equal(playback.cue().en,readable[0].en);
+  clock.sample(1700,false);
+  assert.equal(playback.cue().en,readable[0].en);
+  clock.sample(30,true);
+  assert.equal(playback.cue().en,readable[0].en);
+  clock.sample(230,true);
+  assert.equal(playback.cue().en,readable[1].en);
+  playback.interrupt();
+  clock.sample(9000,true);
+  assert.equal(playback.cue().en,readable[1].en);
 });
 
-test('real audio boundaries advance cues without a cumulative 2.4 second delay',()=>{
-  const p=new CaptionPlayback(readable,1,0);p.start(0);p.audioStart(200);
-  const first=[...readable[0].en+' '],span=1700/first.length;
-  p.addAlignment({chars:first,char_start_times_ms:first.map((_,i)=>i*span),char_durations_ms:first.map(()=>span)});
-  p.addAlignment({chars:[...readable[1].en],char_start_times_ms:[...readable[1].en].map((_,i)=>i*40)});
-  assert.deepEqual(p.cue(1700),readable[0]);assert.deepEqual(p.cue(1899),readable[0]);assert.deepEqual(p.cue(1901),readable[1]);
-  p.audioStart(2000);assert.equal(p.startedAt,200);
+test('without provider timing, long silences do not advance the estimated reading position',()=>{
+  const clock=new CaptionAudioClock();
+  const playback=new CaptionPlayback(readable,1,clock);
+  clock.sample(800,true);
+  assert.equal(playback.cue().en,readable[0].en);
+  clock.sample(5000,false);
+  assert.equal(playback.cue().en,readable[0].en);
+  clock.sample(200,true);
+  assert.equal(playback.cue().en,readable[0].en);
+  clock.sample(600,true);
+  assert.equal(playback.cue().en,readable[1].en);
 });
 
-test('provider timing wins over reading dwell for closely spaced spoken cues',()=>{
-  const p=new CaptionPlayback(readable,1,0);p.audioStart(0);
-  for(const s of readable){const chars=[...s.en+' '],step=500/chars.length;p.addAlignment({chars,char_start_times_ms:chars.map((_,i)=>i*step),char_durations_ms:chars.map(()=>step)});}
-  assert.equal(p.cue(501).en,readable[1].en);
-  assert.equal(p.cue(1001).en,readable[2].en);
+test('late subtitle data starts at the position already reached by the received audio',()=>{
+  const clock=new CaptionAudioClock();
+  clock.sample(1800,true);
+  const playback=new CaptionPlayback(readable,1,clock);
+  for(const line of readable)playback.addAlignment(alignment(line.en+' ',1200));
+  assert.equal(playback.cue().en,readable[1].en);
+  clock.sample(750,true);
+  assert.equal(playback.cue().en,readable[2].en);
 });
-test('late timing catches up to current audio without replaying overdue cues',()=>{
-  const p=new CaptionPlayback(readable,1,0);p.audioStart(0);
-  const chars=[...readable.map(s=>s.en).join(' ')];p.addAlignment({chars,char_start_times_ms:chars.map((_,i)=>i*10),char_durations_ms:chars.map(()=>10)});
-  assert.equal(p.cue(4000).en,readable[2].en);
-  p.audioStart(5000);assert.equal(p.startedAt,0);
+
+test('unrelated alignment does not assign a timestamp to the next sentence',()=>{
+  const timeline=new CaptionTimeline(readable);
+  timeline.addAlignment(alignment(readable[0].en+' ',1000));
+  timeline.addAlignment(alignment('Different response.',100));
+  assert.equal(timeline.aligned.has(1),false);
+  assert.equal(timeline.at(1300),readable[0]);
 });
-test('a delayed animation frame follows the audio clock without a caption backlog',()=>{
-  const p=new CaptionPlayback(readable,1,0);p.audioStart(0);
-  assert.equal(p.cue(20000).en,readable[2].en);
-  assert.equal(p.cue(20016).en,readable[2].en);
-});
-test('a long output silence freezes estimated captions until audio resumes',()=>{
-  const p=new CaptionPlayback(readable,1,0);p.audioSample(0,true);p.audioSample(1000,false);
-  assert.equal(p.cue(4000).en,readable[0].en);
-  p.audioSample(5000,true);assert.equal(p.cue(5000).en,readable[0].en);
-  assert.equal(p.cue(6000).en,readable[1].en);
+test('partial alignment keeps the next estimated cue relative to the last timed cue',()=>{
+  const timeline=new CaptionTimeline(readable);
+  timeline.addAlignment(alignment(readable[0].en+' ',3500));
+  timeline.addAlignment(alignment('Then ',330));
+  assert.equal(timeline.at(3700),readable[1]);
+  assert.equal(timeline.at(4900),readable[1]);
+  assert.equal(timeline.at(5800),readable[2]);
 });
 test('Chinese name correction is limited to confirmed full-name variants',()=>{
   const result=englishSegments([{en:'Names.',zh:'张晨和张思远，早晨去远方。'}]);
@@ -115,3 +137,4 @@ test('cancelled conversion never starts another request',async()=>{
   await assert.rejects(renderEnglish({text:'在。',url:'http://renderer',signal:abort.signal,fetcher:async()=>{count++;abort.abort();return new Response('',{status:502});}}));
   assert.equal(count,1);
 });
+
