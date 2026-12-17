@@ -1,6 +1,8 @@
 // Combine tiny translated fragments instead of imposing a long pause on each.
 // The joined English is unchanged, so provider character offsets still match.
 const wordCount=text=>(text.match(/[\w’'-]+/g)||[]).length;
+export const captionWords=text=>text.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
+const minCaptionMs=450;
 export function groupCaptionSegments(segments){
   const cues=[];
   for(const segment of segments){const last=cues.at(-1);
@@ -13,24 +15,28 @@ export function groupCaptionSegments(segments){
 // Short bilingual cues, using provider character timings when available.
 export class CaptionTimeline {
   constructor(segments,speed=1){
-    this.segments=segments;this.starts=[];this.fallback=[];this.aligned=new Map();this.offset=0;this.cursor=0;this.text='';
+    this.segments=segments;this.starts=[];this.fallback=[];this.aligned=new Map();this.offset=0;this.cursor=0;this.text='';this.words='';
     let time=0;
-    for(const s of segments){this.starts.push(this.text.length);this.fallback.push(time);this.text+=s.en+' ';time+=Math.max(900,wordCount(s.en)/(3*speed)*1000+Math.min(240,(s.en.match(/[,.!?;:]/g)||[]).length*60));}
+    for(const s of segments){this.starts.push(this.words.length);this.fallback.push(time);this.text+=s.en+' ';this.words+=captionWords(s.en);time+=Math.max(900,wordCount(s.en)/(3*speed)*1000+Math.min(240,(s.en.match(/[,.!?;:]/g)||[]).length*60));}
   }
   addAlignment(a){
-    if(!Array.isArray(a?.chars)||!a.chars.length||!Array.isArray(a.char_start_times_ms))return;
-    const chunk=a.chars.join('');
-    let start=this.cursor;
-    // Alignment packets sometimes omit whitespace between chunks. Do not
-    // apply timings from a mismatched chunk to an unrelated sentence.
-    if(!this.text.startsWith(chunk,start)){
-      while(this.text[start]===' ')start++;
-      if(!this.text.startsWith(chunk,start))return;
-    }
+    const chars=a?.chars,times=a?.char_start_times_ms;
+    if(!Array.isArray(chars)||!chars.length||!Array.isArray(times)||times.length!==chars.length)return;
+    if(chars.some(c=>typeof c!=='string')||times.some((t,i)=>!Number.isFinite(t)||t<0||(i>0&&t<times[i-1])))return;
+    const chunk=chars.map(captionWords).join('');
+    // Providers can normalize punctuation and whitespace in speech. Match the
+    // letters/digits but keep the original timestamp of each matched character.
+    if(!this.words.startsWith(chunk,this.cursor))return;
+    const marks=chars.flatMap((char,i)=>Array(captionWords(char).length).fill(times[i]));
+    const gap=times[0];
+    const base=this.offset>0&&gap>=this.offset?0:this.offset;
     for(let index=0;index<this.starts.length;index++){
-      const at=this.starts[index]-start;if(at>=0&&at<a.chars.length&&!this.aligned.has(index))this.aligned.set(index,this.offset+Number(a.char_start_times_ms[at]||0));
+      const at=this.starts[index]-this.cursor;
+      if(at>=0&&at<marks.length&&!this.aligned.has(index))this.aligned.set(index,base+marks[at]);
     }
-    const n=a.chars.length-1;this.offset+=Number(a.char_start_times_ms[n]||0)+Number(a.char_durations_ms?.[n]||0);this.cursor=start+a.chars.length;
+    const last=chars.length-1,duration=a.char_durations_ms?.[last];
+    this.offset=base+times[last]+(Number.isFinite(duration)&&duration>0?duration:0);
+    this.cursor+=chunk.length;
   }
   indexAt(elapsed){
     let index=0,correction=0;
@@ -64,24 +70,30 @@ export class CaptionAudioClock {
   }
 }
 
-// Keep the last visible cue through pauses. When metadata arrives late, select
-// the cue at the current audio position without replaying the old ones.
+// In sync, switching follows the audio. After a late packet or skipped browser
+// frame, walk through the due pairs briefly so an entire translation is not lost.
 export class CaptionPlayback {
   constructor(segments,speed=1,clock=new CaptionAudioClock()){
     this.timeline=new CaptionTimeline(groupCaptionSegments(segments),speed);
     this.clock=clock;
     this.index=0;
     this.shown=null;
+    this.shownAt=0;
     this.stopped=false;
   }
   interrupt(){this.stopped=true;}
   addAlignment(value){this.timeline.addAlignment(value);}
-  cue(){
+  cue(now=this.clock.position){
     if(this.stopped||!this.clock.started)return this.shown;
-    if(this.shown&&this.clock.quiet>0)return this.shown;
     const target=this.timeline.indexAt(this.clock.position);
-    this.index=Math.max(this.index,target);
-    this.shown=this.timeline.segments[this.index]||null;
+    if(!this.shown){
+      this.shown=this.timeline.segments[0]||null;
+      this.shownAt=now;
+    }else if(target>this.index&&now-this.shownAt>=minCaptionMs){
+      this.index++;
+      this.shown=this.timeline.segments[this.index];
+      this.shownAt=now;
+    }
     return this.shown;
   }
 }

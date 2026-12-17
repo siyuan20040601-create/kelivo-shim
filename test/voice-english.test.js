@@ -89,14 +89,15 @@ test('without provider timing, long silences do not advance the estimated readin
   assert.equal(playback.cue().en,readable[1].en);
 });
 
-test('late subtitle data starts at the position already reached by the received audio',()=>{
+test('late subtitle data briefly shows every bilingual cue in order instead of skipping lines',()=>{
   const clock=new CaptionAudioClock();
-  clock.sample(1800,true);
+  clock.sample(2500,true);
   const playback=new CaptionPlayback(readable,1,clock);
   for(const line of readable)playback.addAlignment(alignment(line.en+' ',1200));
-  assert.equal(playback.cue().en,readable[1].en);
-  clock.sample(750,true);
-  assert.equal(playback.cue().en,readable[2].en);
+  assert.deepEqual(playback.cue(3000),readable[0]);
+  assert.deepEqual(playback.cue(3300),readable[0]);
+  assert.deepEqual(playback.cue(3450),readable[1]);
+  assert.deepEqual(playback.cue(3900),readable[2]);
 });
 
 test('unrelated alignment does not assign a timestamp to the next sentence',()=>{
@@ -113,6 +114,16 @@ test('partial alignment keeps the next estimated cue relative to the last timed 
   assert.equal(timeline.at(3700),readable[1]);
   assert.equal(timeline.at(4900),readable[1]);
   assert.equal(timeline.at(5800),readable[2]);
+});
+test('punctuation changes and cumulative timing do not shift the boundary of a later subtitle',()=>{
+  const lines=[{en:'Take your time.',zh:'慢慢来。'},{en:'I’m still right here.',zh:'我还在这里。'}];
+  const timeline=new CaptionTimeline(lines);
+  timeline.addAlignment(alignment('Take your time. ',1200));
+  const next=alignment("I'm still right here.",1500);
+  next.char_start_times_ms=next.char_start_times_ms.map(time=>time+1400);
+  timeline.addAlignment(next);
+  assert.equal(timeline.at(1399),lines[0]);
+  assert.equal(timeline.at(1400),lines[1]);
 });
 test('Chinese name correction is limited to confirmed full-name variants',()=>{
   const result=englishSegments([{en:'Names.',zh:'张晨和张思远，早晨去远方。'}]);

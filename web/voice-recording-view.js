@@ -30,11 +30,17 @@ export function drawCallFrame(canvas,state={},elapsed=0){
     const x=cx+dx+Math.sin(t*.6+dx)*5,y=cy+dy+Math.cos(t*.45+dy)*5;
     const g=c.createRadialGradient(x,y,0,x,y,r*rr);g.addColorStop(0,`rgba(${color},.27)`);g.addColorStop(.5,`rgba(${color},.23)`);g.addColorStop(1,`rgba(${color},0)`);c.fillStyle=g;c.fillRect(x-r,y-r,r*2,r*2);
   }
-  let y=height*.625+16;c.fillStyle='#4b4945';c.font='300 16px -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif';
-  const en=wrapText(c,state.en,344);for(const line of en){c.fillText(line,195,y);y+=24.8;}
-  y+=3;c.fillStyle='#77716a';c.font='300 14px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
-  for(const line of wrapText(c,state.zh,340)){c.fillText(line,195,y);y+=23.1;}
   const bottom=height-75,seconds=Math.floor(elapsed/1000);
+  const enFont='300 16px -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif';
+  const zhFont='300 14px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+  c.font=enFont;const en=wrapText(c,state.en,344);
+  c.font=zhFont;const zh=wrapText(c,state.zh,340);
+  // Move tall caption pairs up so the last Chinese line clears the timer.
+  let y=Math.min(height*.625+16,bottom-69-en.length*24.8-3-Math.max(0,zh.length-1)*23.1);
+  c.fillStyle='#4b4945';c.font=enFont;
+  for(const line of en){c.fillText(line,195,y);y+=24.8;}
+  y+=3;c.fillStyle='#77716a';c.font=zhFont;
+  for(const line of zh){c.fillText(line,195,y);y+=23.1;}
   c.fillStyle='#a19b94';c.font='300 11px -apple-system, sans-serif';c.fillText(`${String(Math.floor(seconds/60)).padStart(2,'0')}:${String(seconds%60).padStart(2,'0')}`,195,bottom-54);
   c.strokeStyle='#8f8980';c.lineWidth=1.4;
   c.fillStyle=state.micMuted?'#dfd5c8':'#eae7e12d';c.beginPath();c.arc(109,bottom,20,0,Math.PI*2);c.fill();
@@ -46,3 +52,4 @@ export function drawCallFrame(canvas,state={},elapsed=0){
   c.fillStyle='#a79d91';c.font='300 10px -apple-system, sans-serif';c.fillText(String(state.status||'').slice(0,70),195,bottom+48);
   c.restore();
 }
+

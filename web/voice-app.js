@@ -1,6 +1,6 @@
 import {Conversation} from '../deploy/voice/node_modules/@elevenlabs/client/dist/platform/web/index.js';
 import {EndAfterPlayback} from './voice-call-control.js';
-import {CaptionAudioClock,CaptionPlayback} from './voice-captions.js';
+import {captionWords,CaptionAudioClock,CaptionPlayback} from './voice-captions.js';
 import {subtitleNames} from '../voice-english.js';
 import {VoiceMotion,pcm16Level} from './voice-visualizer.js';
 import {loadRawAudioProcessor} from '../deploy/voice/node_modules/@elevenlabs/client/dist/platform/web/rawAudioProcessor.generated.js';
@@ -59,7 +59,13 @@ function showRecording(){
   if(!$('save-recording').open)$('save-recording').showModal();
 }
 const status=text=>{$('status').textContent=text;};
-const caption=(en,zh)=>{$('spoken').textContent=en;$('subtitle').textContent=subtitleNames(zh);};
+const caption=(en,zh)=>{
+  $('spoken').textContent=en;
+  $('subtitle').textContent=subtitleNames(zh);
+  const area=$('subtitle').parentElement;
+  // Keep the translation visible when an unusually long pair needs scrolling.
+  area.scrollTop=area.scrollHeight;
+};
 async function api(route,body){const r=await fetch('/call/api/'+route,{method:body===undefined?'GET':'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','x-call-csrf':csrf},...(body===undefined?{}:{body:JSON.stringify(body)})});const j=await r.json();if(!r.ok){if(r.status===401)location.reload();throw new Error(j.error||'通话暂未接通，请稍后再试。');}return j;}
 function resetCues(){playback=null;shown=null;renderedId=null;agentText='';providerEvent=null;appliedAlignment=0;alignments.clear();captionAudio=new CaptionAudioClock();captionTurn=null;outputAt=-Infinity;outputLevel=0;motion.reset();}
 function idle(){endPlayback.reset();endAcknowledging=false;document.body.classList.remove('speaking','recording','voicing');document.documentElement.style.setProperty('--level','0');$('hangup').hidden=true;$('connect').hidden=false;$('connect').disabled=false;$('connect').setAttribute('aria-label','重新接通');$('microphone').disabled=true;$('speaker').disabled=true;$('connection').textContent='通话已结束';connecting=false;waiting=null;clearTimeout(liveTimer);liveTimer=null;liveStream?.close();liveStream=null;resetCues();}
@@ -67,7 +73,7 @@ async function end(reason='通话已结束。',code='manual'){if(!callId&&!conve
 function showWait(){if(!waiting)return;const seconds=Math.max(0,Math.floor((Date.now()-waiting.at)/1000));const label=waiting.stage==='english'?'正在准备英文语音':waiting.stage==='queued'?'上一句还在处理':'正在等张辰回复';status(label+(seconds>=8?' · '+seconds+' 秒':'…'));}
 const normalizedLine=text=>text.replace(/\s+/g,' ').trim();
 function startCaptionTurn(text,liveMessageId=null){
-  const input=normalizedLine(text);
+  const input=captionWords(text)||normalizedLine(text);
   // The transcript and subtitle stream can reach the browser in either order.
   if(captionTurn?.input===input&&((liveMessageId&&!captionTurn.id)||(!liveMessageId&&!captionTurn.fromProvider))){
     if(liveMessageId)captionTurn.id=liveMessageId;
@@ -79,7 +85,7 @@ function startCaptionTurn(text,liveMessageId=null){
   captionTurn={input,id:liveMessageId,fromProvider:!liveMessageId};
 }
 function applyAlignment(){
-  if(!playback||normalizedLine(agentText)!==normalizedLine(playback.timeline.text))return;
+  if(!playback||captionWords(agentText)!==playback.timeline.words)return;
   const chunks=alignments.get(providerEvent)||[];
   while(appliedAlignment<chunks.length)playback.addAlignment(chunks[appliedAlignment++]);
 }
@@ -91,7 +97,7 @@ function receiveLive(value){
   $('transcript').textContent=subtitleNames(m.text);
   if(m.id!==liveId){liveId=m.id;playback?.interrupt();
     startCaptionTurn(m.text,m.id);
-    const sameAudio=m.renderState==='ready'&&normalizedLine(agentText)===m.segments.map(s=>s.en).join(' ');
+    const sameAudio=m.renderState==='ready'&&captionWords(agentText)===captionWords(m.segments.map(s=>s.en).join(' '));
     if(!sameAudio){agentText='';providerEvent=null;appliedAlignment=0;alignments.clear();}
   }
   if(m.renderState==='ready'&&m.segments.length&&renderedId!==m.id){
@@ -178,7 +184,7 @@ async function acknowledgePlayback(proof){
 function animate(){const now=performance.now();let raw=0;if((conversation||demoAudio)&&!soundMuted){try{const value=conversation?.getOutputVolume();if(Number.isFinite(value))raw=value;}catch{}if(now-outputAt<150)raw=Math.max(raw,outputLevel);}
   const level=motion.sample(raw,now);document.documentElement.style.setProperty('--level',String(level));document.body.classList.toggle('voicing',level>.025);
   const endProof=endPlayback.ready(now,alignments.get(providerEvent));if(endProof)void acknowledgePlayback(endProof);
-  if(playback){const cue=playback.cue();if(cue&&cue!==shown){shown=cue;caption(cue.en,cue.zh);}}requestAnimationFrame(animate);}requestAnimationFrame(animate);
+  if(playback){const cue=playback.cue(now);if(cue&&cue!==shown){shown=cue;caption(cue.en,cue.zh);}}requestAnimationFrame(animate);}requestAnimationFrame(animate);
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&(conversation||connecting||demoAudio))void end('页面切到后台，通话已挂断。','page-hidden');});
 window.addEventListener('pagehide',()=>{void recording?.finish();conversation?.endSession();demoAudio?.close();if(callId)fetch('/call/api/end',{method:'POST',credentials:'same-origin',keepalive:true,headers:{'Content-Type':'application/json','x-call-csrf':csrf},body:JSON.stringify({callId,reason:'page-unloaded'})}).catch(()=>{});});
 window.addEventListener('beforeunload',event=>{if(recording||finishingRecording){event.preventDefault();event.returnValue='';}});
