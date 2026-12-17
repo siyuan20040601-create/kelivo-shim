@@ -160,6 +160,28 @@ mute, interrupt, replay, and authenticated call history. Browser autoplay
 restrictions are handled by activating AudioContext on the connect tap and
 showing an explicit resume button if required.
 
+## Resident call actions
+
+An optional `calls` MCP server gives the resident `call_status`, `invite_call`,
+and `end_call`. An invitation goes to the existing private Telegram chat and
+expires after five minutes. Its link opens the owner-authenticated call page.
+The user can accept or decline there. Opening the link alone does not open the
+microphone or request a room token.
+
+To enable the tools, set `callControlKey` to a separate random secret in the
+private Speech Engine configuration and set `callPublicUrl` to the HTTPS call
+site. For invitations, add the existing bot's `telegram.botToken` and private
+chat's `telegram.chatId` to that same private configuration. Register `calls`
+as a private HTTP MCP server at `http://<voice-service>:3460/call/internal/mcp`
+with an `Authorization: Bearer <callControlKey>` header. Add `mcp__calls` to the
+resident's existing tool allowlist and restart its native process with its
+original session and MCP configuration. Keep keys and chat IDs out of Git.
+
+An explicit `end_call` request attaches to one reply in one call. The browser
+checks the final reply's audio alignment and output before acknowledging it.
+If playback cannot be confirmed or the user interrupts, the call stays open.
+A transcript containing a farewell does not run a hangup action by itself.
+
 ## Deployment
 
 Build with `docker build -f deploy/call/Dockerfile -t voice-call .`. Mount a
@@ -258,3 +280,4 @@ Unit tests cover mic rejection, remote-track replacement, final-chunk ordering,
 format fallback and partial-file limits. Desktop
 media smoke tests do not establish iPhone recording/share behavior; that still
 needs an actual phone check.
+

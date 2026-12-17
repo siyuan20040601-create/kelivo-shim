@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {createResidentVoiceAdapter,speechTurn,spokenText,engineSettings} from '../voice-bridge.js';
 import {createVoiceService} from '../voice-service.js';
+import {EndAfterPlayback} from '../web/voice-call-control.js';
 
 test('voice input preserves the resident system verbatim and submits only the real utterance',async()=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'resident-voice-')),file=path.join(dir,'state.json');
@@ -54,7 +55,8 @@ async function setup(residentReply=async()=> '自然回复。',renderReply=async
   const login=async()=>{const r=await req('/login',{key:'existing-key'});cookie=r.headers.get('set-cookie').split(';')[0];csrf=(await(await req('/api/state')).json()).csrf;return r;};
   const connect=async()=>{const r=await req('/api/connect',{});return r.json();};
   const socket=id=>({conversationId:id,isOpen:true,sent:[],closed:0,async sendResponse(text){this.sent.push(text);},close(){this.closed++;this.isOpen=false;}});
-  return {...s,file,req,login,connect,socket,tokens:()=>tokens,close:async()=>{s.server.closeAllConnections();await new Promise(r=>s.server.close(r));fs.rmSync(dir,{recursive:true,force:true});}};
+  const rpc=(name,args={},headers={})=>fetch(origin+'/call/internal/mcp',{method:'POST',headers:{Authorization:'Bearer private-control-key','Content-Type':'application/json',...headers},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}})});
+  return {...s,file,req,login,connect,socket,rpc,tokens:()=>tokens,close:async()=>{s.server.closeAllConnections();await new Promise(r=>s.server.close(r));fs.rmSync(dir,{recursive:true,force:true});}};
 }
 
 test('owner login and CSRF gate room tokens; reading pages and history makes no token/model requests',async()=>{
@@ -202,6 +204,135 @@ test('authenticated subtitle stream publishes ready captions before audio submis
     socket.sendResponse=async text=>{const value=await ready;assert.equal(value.message.segments[0].zh,'我在这里。');assert.equal(value.message.segments[0].en,text);socket.sent.push(text);};
     await s.callbacks.onTranscript([{role:'user',content:'你在吗？'}],new AbortController().signal,socket);
     assert.equal(calls,1);assert.deepEqual(socket.sent,['I am here.']);
-    await s.req('/api/end',{callId:c.callId});assert.equal((await next()).ended,true);assert.equal(await next(),null);
+    await s.req('/api/end',{callId:c.callId});
+    let frame;do{frame=await next();assert.ok(frame);}while(!frame.ended);
+    assert.equal(await next(),null);
   }finally{await reader?.cancel().catch(()=>{});await s.close();}
+});
+
+
+const controlOptions={controlKey:'private-control-key',publicUrl:'https://example.test'};
+async function callTool(service,name,args){
+  const response=await service.rpc(name,args);
+  assert.equal(response.status,200);
+  return (await response.json()).result;
+}
+const toolValue=result=>{
+  assert.equal(result.isError,false,result.content[0].text);
+  return JSON.parse(result.content[0].text);
+};
+
+test('an invitation creates only one Telegram card and can be accepted only once by the owner',async()=>{
+  const notices=[];
+  const service=await setup(undefined,undefined,{...controlOptions,notifyInvite:async notification=>{
+    notices.push(notification);
+    return {ok:true,messageId:1};
+  }});
+  try{
+    assert.equal((await service.rpc('invite_call',{}, {Authorization:'Bearer existing-key'})).status,403);
+    assert.equal((await service.rpc('invite_call',{}, {Origin:'https://other.example'})).status,403);
+    const first=toolValue(await callTool(service,'invite_call',{note:'想聊两句。'}));
+    const again=toolValue(await callTool(service,'invite_call',{}));
+    assert.equal(first.id,again.id);
+    assert.equal(notices.length,1);
+    assert.equal(notices[0].url,'https://example.test/call?invite='+first.id);
+    assert.equal(service.tokens(),0);
+    assert.equal((await service.req('/api/invitations/'+first.id)).status,401);
+    const login=await service.req('/login',{key:'existing-key',invite:first.id});
+    assert.equal(login.headers.get('location'),'/call?invite='+first.id);
+    await service.login();
+    assert.equal((await(await service.req('/api/invitations/'+first.id)).json()).state,'ringing');
+    const accepted=await service.req('/api/connect',{invitationId:first.id});
+    assert.equal(accepted.status,200);
+    await service.req('/api/end',{callId:(await accepted.json()).callId});
+    assert.equal((await service.req('/api/connect',{invitationId:first.id})).status,409);
+    assert.equal(service.tokens(),1);
+  }finally{await service.close();}
+});
+
+test('declined and expired invitations cannot create calls',async()=>{
+  let time=Date.now();
+  const service=await setup(undefined,undefined,{...controlOptions,now:()=>time,notifyInvite:async()=>({ok:true})});
+  try{
+    await service.login();
+    const first=toolValue(await callTool(service,'invite_call'));
+    assert.equal((await(await service.req('/api/decline',{invitationId:first.id})).json()).state,'declined');
+    assert.equal((await service.req('/api/connect',{invitationId:first.id})).status,409);
+    time+=61000;
+    const second=toolValue(await callTool(service,'invite_call'));
+    time+=301000;
+    assert.equal((await(await service.req('/api/invitations/'+second.id)).json()).state,'expired');
+    assert.equal((await service.req('/api/connect',{invitationId:second.id})).status,409);
+    assert.equal(service.tokens(),0);
+  }finally{await service.close();}
+});
+
+test('only a scoped hangup request and completed playback can end the live call',async()=>{
+  let release;
+  let entered;
+  const residentStarted=new Promise(resolve=>{entered=resolve;});
+  const service=await setup(async({text})=>{
+    if(text==='晚安。')return '晚安。';
+    entered();
+    return new Promise(resolve=>{release=resolve;});
+  },undefined,controlOptions);
+  try{
+    await service.login();
+    const call=await service.connect();
+    const socket=service.socket('conv-1');service.callbacks.onInit('conv-1',socket);
+    const transcript=[{role:'user',content:'晚安。'}];
+    await service.callbacks.onTranscript(transcript,new AbortController().signal,socket);
+    assert.equal(socket.closed,0);
+    assert.equal((await(await service.req('/api/live/'+call.callId)).json()).agentEnd,null);
+    const work=service.callbacks.onTranscript([...transcript,{role:'user',content:'你准备结束电话吗？'}],new AbortController().signal,socket);
+    await residentStarted;
+    const status=toolValue(await callTool(service,'call_status')).active;
+    assert.equal((await callTool(service,'end_call',{callId:call.callId,turnId:'earlier-turn'})).isError,true);
+    const armed=toolValue(await callTool(service,'end_call',{callId:call.callId,turnId:status.turnId}));
+    const proof={callId:call.callId,requestId:armed.requestId,turnId:status.turnId};
+    assert.equal((await service.req('/api/playback-complete',proof)).status,409);
+    assert.equal(socket.closed,0);
+    release('我先挂啦，等会儿见。');await work;
+    assert.equal(socket.closed,0);
+    assert.equal((await service.req('/api/playback-complete',{...proof,requestId:'other'})).status,409);
+    assert.deepEqual(await (await service.req('/api/playback-complete',proof)).json(),{ok:true,ended:true});
+    assert.equal(socket.closed,1);
+    assert.equal((await(await service.req('/api/live/'+call.callId)).json()).endReason,'agent-ended');
+  }finally{release?.('结束。');await service.close();}
+});
+
+test('interruption cancels an armed hangup and leaves the call open',async()=>{
+  const service=await setup(undefined,undefined,controlOptions);
+  try{
+    await service.login();
+    const call=await service.connect(),socket=service.socket('conv-1');
+    service.callbacks.onInit('conv-1',socket);
+    await service.callbacks.onTranscript([{role:'user',content:'我还想再聊一下。'}],new AbortController().signal,socket);
+    const {turnId}=toolValue(await callTool(service,'call_status')).active;
+    const {requestId}=toolValue(await callTool(service,'end_call',{callId:call.callId,turnId}));
+    const proof={callId:call.callId,requestId,turnId};
+    assert.deepEqual(await(await service.req('/api/playback-complete',{...proof,interrupted:true})).json(),{ok:true,ended:false});
+    assert.equal((await service.req('/api/playback-complete',proof)).status,409);
+    assert.equal(socket.closed,0);
+  }finally{await service.close();}
+});
+
+test('a pause before the final words never acknowledges playback',()=>{
+  const playback=new EndAfterPlayback();
+  const target={id:'hangup-1',turnId:'reply-1'};
+  const message={id:'reply-1',responseSentAt:'sent',renderState:'ready',segments:[{en:'Talk soon.',zh:'待会儿聊。'}]};
+  const align=(text,ms)=>({chars:[...text],char_start_times_ms:[...text].map((_,i)=>ms*i/text.length),char_durations_ms:[...text].map(()=>ms/text.length)});
+  playback.update(target,message);
+  playback.response('Talk soon.');
+  playback.mode('speaking',0);
+  for(let ms=0;ms<=500;ms+=50)playback.sample(ms,true);
+  playback.mode('listening',520);
+  assert.equal(playback.ready(2000,[align('Talk ',650)]),null);
+  assert.equal(playback.ready(2000,[align('Talk soon.',1500)]),null);
+  playback.mode('speaking',2100);
+  for(let ms=2100;ms<=3000;ms+=50)playback.sample(ms,true);
+  playback.mode('listening',3100);
+  assert.equal(playback.ready(3200,[align('Talk soon.',1500)]),null);
+  assert.deepEqual(playback.ready(4100,[align('Talk soon.',1500)]),{requestId:'hangup-1',turnId:'reply-1'});
+  assert.equal(playback.ready(4200,[align('Talk soon.',1500)]),null);
 });

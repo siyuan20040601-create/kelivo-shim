@@ -18,6 +18,8 @@
   </div>
   <aside class="recording-note"><label class="record-option" id="record-option"><input type="checkbox" id="keep-call" checked> 保存本次通话</label><p class="record-state" id="record-state" role="status">仅录张辰，文件留在本机。</p></aside>
 </main>
+<dialog id="incoming-call"><header><h2>张辰来电</h2></header><p id="incoming-note"></p><p id="incoming-status">接听后会打开麦克风。</p><div class="incoming-actions"><button id="decline-call">暂不接听</button><button id="accept-call" class="primary">接听</button></div></dialog>
 <dialog id="records"><header><h2>通话记录</h2><button id="close-records" class="icon" aria-label="关闭通话记录">×</button></header><section class="current-transcript" aria-label="实时语音转写"><span>你刚刚说</span><p id="transcript">接通后，你说的话会显示在这里。</p></section><div id="record-list"></div><article id="record-detail"></article></dialog>
 <dialog id="save-recording"><header><h2>保存本次通话</h2><button id="close-save" class="icon" aria-label="关闭保存通话">×</button></header><p id="save-note"></p><div id="saved-media"></div></dialog>
 </body></html>
+
